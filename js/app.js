@@ -1290,7 +1290,29 @@ function syncMenu() {
 
 // --- Start ---
 
+/**
+ * Dropbox returns Android sign-ins here too (the address registered for both). Such an answer
+ * has a state starting with "android." and is handed on to the Android app.
+ */
+function handOffToAndroid() {
+  const params = new URLSearchParams(location.search);
+  if (!params.get('state')?.startsWith('android.')) return false;
+  const query = new URLSearchParams();
+  for (const key of ['code', 'state', 'error']) if (params.has(key)) query.set(key, params.get(key));
+  const scheme = `db-${DROPBOX_APP_KEY}`;
+  const intent = `intent://1/connect?${query}#Intent;scheme=${scheme};package=com.example.pdfscan;end`;
+  const direct = `${scheme}://1/connect?${query}`;
+  app.replaceChildren(h('div', { class: 'screen handoff' },
+    h('h1', {}, 'Back to PDF Scan'),
+    h('p', {}, params.has('code') ? 'Dropbox is connected. Tap below to finish in the PDF Scan app.' : 'Dropbox did not connect. Tap below to return to the PDF Scan app.'),
+    h('a', { class: 'primary big button', href: intent }, 'Open PDF Scan'),
+    h('p', { class: 'small' }, 'If nothing happens: ', h('a', { href: direct }, 'try this link'), '.')));
+  setTimeout(() => location.assign(intent), 300);
+  return true;
+}
+
 async function main() {
+  if (handOffToAndroid()) return;
   try {
     state.store = await Store.open(await IdbBackend.open());
   } catch (e) {

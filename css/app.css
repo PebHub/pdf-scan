@@ -206,3 +206,8 @@ button.big { padding: 14px 32px; font-size: 18px; display: inline-flex; align-it
 .sync-line.signin, .sync-line.error { color: var(--danger); }
 .sync-line.syncing .icon { animation: spin 1.2s linear infinite; }
 .sync-line:disabled { opacity: 1; }
+
+.handoff { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 16px; padding: 32px; text-align: center; min-height: 100vh; }
+.handoff .button { display: inline-flex; align-items: center; justify-content: center; text-decoration: none; padding: 14px 28px; border-radius: 12px; }
+.handoff .small { font-size: 14px; color: var(--muted); }
+.handoff a.primary { background: var(--accent); color: #fff; font-weight: 600; }
