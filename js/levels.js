@@ -76,3 +76,19 @@ export function orderCorners(c) {
   }
   return out;
 }
+
+/** Long side over short side of DIN A4 (and every other A size). */
+export const A4_RATIO = Math.SQRT2;
+
+/**
+ * The size to straighten a page of measured size [w] × [h] to. The outline seen at an angle
+ * never gives the exact shape, so a page within 10% of A4's shape is taken to be A4: its long
+ * side stays, the short side follows A4. Other shapes, such as receipts, keep their measure.
+ */
+export function pageShape(w, h) {
+  const long = Math.max(w, h);
+  const short = Math.min(w, h);
+  const off = short > 0 ? long / short / A4_RATIO : 0;
+  if (!(off >= 1 / 1.1 && off <= 1.1)) return [w, h];
+  return w >= h ? [long, long / A4_RATIO] : [long / A4_RATIO, long];
+}

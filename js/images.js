@@ -2,7 +2,7 @@
 // Android app's DocumentDetector.kt. Every cv.Mat is deleted when done: OpenCV.js memory is not
 // collected by the browser.
 
-import { Filter, defaultLevels, isNeutral, levelsTable, applyTable, orderCorners } from './levels.js';
+import { Filter, defaultLevels, isNeutral, levelsTable, applyTable, orderCorners, pageShape } from './levels.js';
 
 let cv = null;
 let loading = null;
@@ -122,8 +122,7 @@ export function cutOut(imageData, corners, maxLongSide = 2480) {
 
 function straighten(source, c, maxLongSide) {
   const side = (a, b) => Math.hypot(c[a * 2] - c[b * 2], c[a * 2 + 1] - c[b * 2 + 1]);
-  const w = Math.max(side(0, 1), side(3, 2));
-  const h = Math.max(side(0, 3), side(1, 2));
+  const [w, h] = pageShape(Math.max(side(0, 1), side(3, 2)), Math.max(side(0, 3), side(1, 2)));
   const scale = Math.min(1, maxLongSide / Math.max(w, h));
   const width = Math.max(1, Math.round(w * scale));
   const height = Math.max(1, Math.round(h * scale));

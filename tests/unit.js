@@ -1,7 +1,7 @@
 // Checks of the app's parts, run in a browser by tests/unit.html. Results go to the page and,
 // when the test server is listening, to /report.
 
-import { Filter, defaultLevels, levelsTable, histogram, applyTable, orderCorners } from '../js/levels.js';
+import { Filter, defaultLevels, levelsTable, histogram, applyTable, orderCorners, pageShape, A4_RATIO } from '../js/levels.js';
 import { guessTitle } from '../js/title.js';
 import { makePdf, pdfImages, jpegInfo } from '../js/pdf.js';
 import { Store, MemoryBackend } from '../js/store.js';
@@ -56,6 +56,16 @@ await test('levels: applies a table to each channel and keeps alpha', () => {
   applyTable(new Uint8ClampedArray([0x10, 0x20, 0x30, 0x80]), table, out);
   same([...out], [0xef, 0xdf, 0xcf, 0x80]);
 });
+await test('shape: nearly A4 becomes A4, other shapes stay', () => {
+  const near = (a, b) => yes(Math.abs(a[0] - b[0]) < 0.01 && Math.abs(a[1] - b[1]) < 0.01, `${a} vs ${b}`);
+  near(pageShape(740, 1000), [1000 / A4_RATIO, 1000]);
+  near(pageShape(660, 1000), [1000 / A4_RATIO, 1000]);
+  near(pageShape(2000, 1300), [2000, 2000 / A4_RATIO]);
+  near(pageShape(300, 1000), [300, 1000]);
+  near(pageShape(1000, 1000), [1000, 1000]);
+  near(pageShape(856, 540), [856, 540]);
+});
+
 await test('corners: ordered from top-left, clockwise', () => {
   const expected = [10, 10, 90, 12, 95, 80, 5, 85];
   same(orderCorners([95, 80, 10, 10, 5, 85, 90, 12]), expected);
@@ -304,6 +314,17 @@ await test('dropbox: a lost answer makes no duplicate, even if renamed meanwhile
   same(box.tree(), ['Later.pdf']);
 });
 
+await test('dropbox: a lost answer, then a rename before the next run, leaves no stray copy', async () => {
+  const { store, box, sync, pdf } = await syncSetup();
+  await store.save('', pdf(), new Date(2020, 0, 1));
+  box.loseNext = true;
+  try { await sync(); } catch {}
+  await store.rename('Scan 2020-01-01 00.00.00.pdf', 'Renamed');
+  await sync();
+  same(box.tree(), ['Renamed.pdf']);
+  same(box.uploads, 1, 'not uploaded again');
+});
+
 await test('dropbox: changes made during an upload are applied by the next run', async () => {
   const { store, box, sync, pdf } = await syncSetup();
   await store.createFolder('', 'F');
@@ -477,7 +498,7 @@ await test('opencv: cuts out a straight page and removes the table at its edges'
   // Corners a little outside the page, as a hurried outline would be.
   const generous = [200, 80, 1022, 120, 972, 1192, 158, 1142];
   page = cutOut(imageDataOf(photoOfPage(1200, 1300, truth)), generous);
-  yes(page.width > 780 && page.width < 880 && page.height > 1020 && page.height < 1120, `size ${page.width}×${page.height}`);
+  yes(page.height > 1020 && page.height < 1120 && Math.abs(page.height / page.width / A4_RATIO - 1) < 0.02, `size ${page.width}×${page.height}, A4 shape`);
   const gray = applyFilter(page, Filter.GRAY);
   // No dark pixels left in the outer 2% on any side.
   const band = Math.round(page.width * 0.02);

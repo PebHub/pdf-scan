@@ -275,11 +275,18 @@ export class DropboxSync {
     if (skipped) throw new SyncIncomplete(`${skipped} ${skipped === 1 ? 'item' : 'items'} could not be synced: the name is taken in Dropbox`);
   }
 
-  /** Entries whose copy is gone are uploaded again; ones moved in Dropbox are moved back. */
+  /**
+   * Entries whose copy is gone are uploaded again; ones moved in Dropbox are moved back. A
+   * reservation left by an interrupted run takes over what that run left at its place, if anything.
+   */
   reconcile(remote) {
+    const tracked = new Set([...this.index.entries.values()].map((e) => e.id).filter(Boolean));
+    const untracked = new Map([...remote].filter(([id]) => !tracked.has(id)).map(([id, it]) => [it.lower, { id, folder: it.folder }]));
     for (const [path, e] of [...this.index.entries]) {
       if (!e.id) {
-        this.index.entries.delete(path); // a reservation left by an interrupted run
+        const left = untracked.get(e.remote.toLowerCase());
+        if (left && left.folder === this.store.isFolder(path)) this.index.entries.set(path, { id: left.id, remote: e.remote });
+        else this.index.entries.delete(path);
       } else if (!remote.has(e.id)) {
         this.index.entries.delete(path);
       } else if (remote.get(e.id).lower !== e.remote.toLowerCase()) {
