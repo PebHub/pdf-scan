@@ -5,9 +5,11 @@ import { Filter, FILTERS, defaultLevels, sameLevels, levelsTable, histogram, app
 import { loadCv, cvLoaded, detect, cutOut, prepare, applyFilter } from './images.js';
 import { makePdf, pdfImages } from './pdf.js';
 import { readTitle, warmUp } from './ocr.js';
+import { DriveIndex, DriveSync, DriveClient, DriveAuth, DriveError } from './drive.js';
+import { GOOGLE_CLIENT_ID } from './config.js';
 
 const app = document.getElementById('app');
-const state = { store: null, folder: '', scan: null };
+const state = { store: null, folder: '', scan: null, onList: false };
 
 // --- Small helpers ---
 
@@ -47,6 +49,8 @@ const ICONS = {
   move: '<path d="M3 7a2 2 0 012-2h4l2 2h8a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2zM10 13h6M13 10l3 3-3 3"/>',
   up: '<path d="M12 19V5M6 11l6-6 6 6"/>',
   chevron: '<path d="M9 5l7 7-7 7"/>',
+  cloud: '<path d="M7 18a4 4 0 01-.6-8 6 6 0 0111.4 1.5A3.3 3.3 0 0117.5 18z"/>',
+  sync: '<path d="M20 12a8 8 0 01-14.3 4.9M4 12A8 8 0 0118.3 7.1M18 3v4.5h-4.5M6 21v-4.5h4.5"/>',
 };
 
 const icon = (name) =>
@@ -91,6 +95,7 @@ let leaveScreen = null;
 
 /** Shows [screen]; [onLeave] runs when another screen replaces it. */
 function show(screen, onLeave = null) {
+  state.onList = false;
   const leave = leaveScreen;
   leaveScreen = onLeave;
   leave?.();
@@ -259,7 +264,7 @@ function actionSheet(title, actions) {
 // --- Documents ---
 
 function showList(message = null) {
-  const { store } = state;
+  const { store, drive } = state;
   if (!store.isFolder(state.folder)) state.folder = '';
   const folder = state.folder;
   const items = store.list(folder);
@@ -284,12 +289,15 @@ function showList(message = null) {
   show(h('div', { class: 'screen list-screen' },
     h('header', { class: 'bar' },
       folder ? iconButton('back', 'Back', () => { state.folder = parentOf(folder); showList(); }) : h('span', { class: 'bar-spacer' }),
+      drive ? h('span', { class: 'bar-spacer' }) : null,
       h('div', { class: 'bar-title' },
         h('h1', {}, parts.length ? parts[parts.length - 1] : 'PDF Scan'),
         parts.length ? h('div', { class: 'bar-sub' }, ['Top level', ...parts.slice(0, -1)].join(' › ')) : null),
       iconButton('newFolder', 'New folder', async () => {
         if (await newFolderIn(folder)) showList();
-      })),
+      }),
+      drive ? iconButton('cloud', 'Google Drive', driveMenu) : null),
+    drive ? syncLine() : null,
     isIos && !standalone && !folder
       ? h('p', { class: 'install-hint' }, 'To install: tap Share, then “Add to Home Screen”.')
       : null,
@@ -297,7 +305,9 @@ function showList(message = null) {
       items.length ? items.map(row) : h('p', { class: 'empty' }, folder ? 'This folder is empty.' : 'No documents yet. Tap Scan to start.')),
     h('footer', { class: 'list-footer' },
       h('button', { class: 'primary big', onclick: startScan }, icon('camera'), 'Scan'))));
+  state.onList = true;
   if (message) toast(message);
+  if (drive) setTimeout(maybeReconnect, 1500);
 }
 
 function itemActions(item) {
@@ -1145,6 +1155,153 @@ async function fileDocument(path, title) {
   showList(moved ? `Saved as “${titleOf(moved)}”` : 'The document could not be moved.');
 }
 
+// --- Google Drive ---
+
+const SILENT_RETRY_MS = 10 * 60_000;
+
+/** Sync state: one run at a time; a change during a run starts another one after it. */
+function setUpDrive() {
+  if (!GOOGLE_CLIENT_ID) return;
+  const index = new DriveIndex(localStorage);
+  const auth = new DriveAuth({ clientId: GOOGLE_CLIENT_ID, redirectUri: new URL('.', location.href).href });
+  state.drive = { auth, index, running: false, again: false, timer: 0, status: 'idle', message: '' };
+  state.store.index = index;
+  state.store.onChange = () => scheduleSync(1500);
+
+  const answer = auth.takeRedirect(location.hash);
+  if (answer) {
+    history.replaceState(null, '', location.pathname + location.search);
+    if (answer.ok) {
+      localStorage.removeItem('pdfscan.driveSilentTry');
+      if (!answer.silent) setTimeout(() => toast('Connected to Google Drive'), 300);
+    } else if (!answer.silent && answer.error !== 'access_denied') {
+      setTimeout(() => alert(`Google sign-in did not work (${answer.error}).`), 300);
+    }
+  }
+  addEventListener('online', () => scheduleSync(500));
+  document.addEventListener('visibilitychange', () => document.visibilityState === 'visible' && scheduleSync(500));
+  scheduleSync(800);
+}
+
+function scheduleSync(delay) {
+  const d = state.drive;
+  if (!d?.auth.connected) return;
+  clearTimeout(d.timer);
+  d.timer = setTimeout(runSync, delay);
+}
+
+async function runSync() {
+  const d = state.drive;
+  if (!d?.auth.connected) return;
+  if (d.running) {
+    d.again = true;
+    return;
+  }
+  const token = d.auth.token();
+  if (!token) return setStatus('signin');
+  d.running = true;
+  setStatus('syncing');
+  try {
+    do {
+      d.again = false;
+      await new DriveSync(state.store, d.index, new DriveClient(token)).run();
+    } while (d.again);
+    localStorage.setItem('pdfscan.driveSynced', String(Date.now()));
+    setStatus('synced');
+  } catch (e) {
+    console.warn('Sync stopped', e);
+    if (e instanceof DriveError && e.status === 401) {
+      d.auth.dropToken();
+      setStatus('signin');
+      setTimeout(maybeReconnect, 500);
+    } else if (e instanceof DriveError && e.isTemporary) {
+      setStatus('waiting', navigator.onLine ? 'Google Drive is busy' : 'Offline');
+      scheduleSync(60_000);
+    } else {
+      setStatus('error', e.message || String(e));
+    }
+  } finally {
+    d.running = false;
+  }
+}
+
+function pendingChanges() {
+  const d = state.drive;
+  return new DriveSync(state.store, d.index, null).pending();
+}
+
+function setStatus(status, message = '') {
+  state.drive.status = status;
+  state.drive.message = message;
+  const line = document.querySelector('.sync-line');
+  if (line) line.replaceWith(syncLine());
+}
+
+/** The line under the title: what sync is doing, and a tap to sync or sign in again. */
+function syncLine() {
+  const d = state.drive;
+  if (!d.auth.connected) return h('span', { class: 'sync-line', hidden: true });
+  const waiting = pendingChanges();
+  const changes = `${waiting} ${waiting === 1 ? 'change' : 'changes'}`;
+  const synced = Number(localStorage.getItem('pdfscan.driveSynced') || 0);
+  let text;
+  let action = () => runSync();
+  if (d.status === 'syncing') {
+    text = 'Syncing with Google Drive…';
+    action = null;
+  } else if (d.status === 'signin' || (!d.auth.token() && waiting)) {
+    text = waiting ? `${changes} to sync · tap to sign in to Google` : 'Tap to sign in to Google again';
+    action = () => d.auth.signIn();
+  } else if (d.status === 'waiting') {
+    text = `${d.message} · ${changes} waiting`;
+  } else if (d.status === 'error') {
+    text = `Google Drive: ${d.message} · tap to retry`;
+  } else if (waiting) {
+    text = `${changes} to sync · tap to sync now`;
+  } else {
+    text = synced ? `Synced with Google Drive · ${formatDate(synced)}` : 'Google Drive connected';
+  }
+  return h('button', { class: `sync-line ${d.status}`, onclick: action, disabled: !action }, icon(d.status === 'syncing' ? 'sync' : 'cloud'), text);
+}
+
+/**
+ * Access lasts an hour. When it ran out and changes are waiting, ask Google again without a
+ * prompt, which leaves the app for a moment. Only from the list, never during a scan or a
+ * dialog, and at most every ten minutes.
+ */
+function maybeReconnect() {
+  const d = state.drive;
+  if (!d?.auth.connected || d.auth.token() || !navigator.onLine) return;
+  if (!state.onList || state.scan || document.querySelector('.modal') || document.visibilityState !== 'visible') return;
+  if (!pendingChanges()) return;
+  const last = Number(localStorage.getItem('pdfscan.driveSilentTry') || 0);
+  if (Date.now() - last < SILENT_RETRY_MS) return;
+  localStorage.setItem('pdfscan.driveSilentTry', String(Date.now()));
+  d.auth.signIn(true);
+}
+
+function driveMenu() {
+  const d = state.drive;
+  if (!d.auth.connected) {
+    actionSheet('Google Drive', [
+      ['Connect Google Drive', 'cloud', () => {
+        if (confirm('PDF Scan will copy your documents and folders to a folder “PDF Scan iPhone” in your Google Drive, and keep it up to date while the app is open. It can only see files it created.\n\nContinue to Google?')) d.auth.signIn();
+      }],
+    ]);
+    return;
+  }
+  actionSheet('Google Drive', [
+    ['Sync now', 'sync', () => (d.auth.token() ? runSync() : d.auth.signIn())],
+    ['Disconnect Google Drive', 'close', () => {
+      if (!confirm('Stop syncing? Copies already in Google Drive stay there. Connecting again later uploads everything to a new folder.')) return;
+      d.auth.disconnect();
+      d.index.clear();
+      setStatus('idle');
+      showList('Google Drive disconnected');
+    }, 'danger'],
+  ]);
+}
+
 // --- Start ---
 
 async function main() {
@@ -1155,6 +1312,7 @@ async function main() {
     console.error(e);
     return;
   }
+  setUpDrive();
   showList();
   // Only on the real site: on a test server, cached files would hide changes.
   if ('serviceWorker' in navigator && location.protocol === 'https:') {

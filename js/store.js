@@ -132,11 +132,21 @@ export class Store {
     this.backend = backend;
     this.items = new Map(); // path -> {path, folder, modified, size}, without contents
     this.queue = Promise.resolve();
+    this.index = null; // the DriveIndex, kept in step with moves and deletions
+    this.onChange = null; // called after every change, to start a sync
+  }
+
+  /** Every item below [folder], each folder before its contents. */
+  walk(folder = '') {
+    return this.list(folder).flatMap((it) => (it.folder ? [it, ...this.walk(it.path)] : [it]));
   }
 
   /** Runs changes one after another, as the Android store's synchronized methods do. */
   serial(work) {
-    const result = this.queue.then(work);
+    const result = this.queue.then(work).then((value) => {
+      this.onChange?.();
+      return value;
+    });
     this.queue = result.catch(() => {});
     return result;
   }
@@ -242,6 +252,7 @@ export class Store {
     const moved = pairs.map(([p, q]) => [q, { ...this.items.get(p), path: q }]);
     pairs.forEach(([p]) => this.items.delete(p));
     moved.forEach(([q, item]) => this.items.set(q, item));
+    this.index?.relocated(from, to);
     return true;
   }
 
@@ -252,6 +263,7 @@ export class Store {
       const gone = [...this.items.keys()].filter((p) => isWithin(p, path));
       await this.backend.remove(gone);
       gone.forEach((p) => this.items.delete(p));
+      if (gone.length) this.index?.deleted(path);
       return gone.length > 0;
     });
   }

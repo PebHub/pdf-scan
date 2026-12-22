@@ -200,3 +200,9 @@ button.big { padding: 14px 32px; font-size: 18px; display: inline-flex; align-it
 @keyframes spin { to { transform: rotate(360deg); } }
 
 .toast { position: fixed; left: 50%; bottom: calc(var(--bottom) + 96px); transform: translateX(-50%); background: #2a2d31; color: #fff; padding: 12px 18px; border-radius: 12px; z-index: 50; max-width: calc(100% - 32px); box-shadow: 0 4px 16px rgba(0, 0, 0, 0.3); }
+
+.sync-line { display: flex; align-items: center; justify-content: center; gap: 6px; margin: 0 auto; padding: 4px 12px 6px; border: none; background: transparent; color: var(--muted); font-size: 13px; width: 100%; }
+.sync-line .icon { width: 16px; height: 16px; }
+.sync-line.signin, .sync-line.error { color: var(--danger); }
+.sync-line.syncing .icon { animation: spin 1.2s linear infinite; }
+.sync-line:disabled { opacity: 1; }

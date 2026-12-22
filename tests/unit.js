@@ -7,6 +7,7 @@ import { makePdf, pdfImages, jpegInfo } from '../js/pdf.js';
 import { Store, MemoryBackend } from '../js/store.js';
 import { loadCv, detect, cutOut, prepare, applyFilter } from '../js/images.js';
 import { readTitle } from '../js/ocr.js';
+import { DriveIndex, DriveSync, DriveClient, DriveAuth, ROOT_NAME, SCOPE } from '../js/drive.js';
 
 const results = [];
 async function test(name, fn) {
@@ -166,6 +167,208 @@ await test('store: names, folders, moves and deletes', async () => {
   same(store.list('').map((i) => i.path), ['Archive', 'Paid'], 'folders by name');
   same(await store.delete('Paid'), true);
   same([...store.items.keys()], ['Archive'], 'deleted with contents');
+});
+
+// --- Google Drive ---
+
+class MapStorage {
+  constructor() { this.m = new Map(); }
+  getItem(k) { return this.m.has(k) ? this.m.get(k) : null; }
+  setItem(k, v) { this.m.set(k, String(v)); }
+  removeItem(k) { this.m.delete(k); }
+}
+
+/** Drive in memory. [loseNext] creates the item but fails as if the answer got lost. */
+class FakeDrive {
+  constructor() { this.files = new Map(); this.n = 0; this.uploads = 0; this.loseNext = false; this.hook = null; }
+  async newId() { return `id${++this.n}`; }
+  async get(id) { const f = this.files.get(id); return f ? { name: f.name, parent: f.parent, trashed: f.trashed } : null; }
+  async create(id, name, parent, blob) {
+    if (this.files.has(id)) return false;
+    if (blob) this.uploads++;
+    this.files.set(id, { name, parent, trashed: false, folder: !blob, size: blob?.size ?? 0 });
+    await this.hook?.(name);
+    if (this.loseNext) { this.loseNext = false; throw new Error('lost'); }
+    return true;
+  }
+  async update(id, name, oldParent, newParent) {
+    const f = this.files.get(id); if (!f) return false;
+    f.name = name; if (oldParent !== newParent) f.parent = newParent; return true;
+  }
+  async trash(id) { const f = this.files.get(id); if (f) f.trashed = true; }
+  /** Live paths below the top folder, like the store's. */
+  tree() {
+    const root = [...this.files].find(([, f]) => f.parent === null && !f.trashed)?.[0];
+    const pathOf = (id) => { const f = this.files.get(id); if (f.trashed) return null; if (id === root) return ''; if (!f.parent) return null; const p = pathOf(f.parent); return p === null ? null : (p ? `${p}/${f.name}` : f.name); };
+    return [...this.files.keys()].map(pathOf).filter((p) => p).sort();
+  }
+}
+
+async function syncSetup() {
+  const storage = new MapStorage();
+  const store = await Store.open(new MemoryBackend());
+  store.index = new DriveIndex(storage);
+  const drive = new FakeDrive();
+  const sync = () => new DriveSync(store, store.index, drive).run();
+  const pdf = (text = 'x') => new Blob([`%PDF ${text}`], { type: 'application/pdf' });
+  return { storage, store, drive, sync, pdf };
+}
+const localTree = (store) => store.walk().map((i) => i.path).sort();
+
+await test('drive: mirrors the tree once, even after a restart', async () => {
+  const { storage, store, drive, sync, pdf } = await syncSetup();
+  await store.createFolder('', 'Bills');
+  const doc = await store.save('Bills', pdf());
+  await sync();
+  same(drive.tree(), localTree(store));
+  same(drive.files.get(store.index.entry('').id).name, ROOT_NAME);
+  same(drive.uploads, 1);
+  // A new start reads the index back.
+  store.index = new DriveIndex(storage);
+  await sync();
+  same(drive.uploads, 1, 'not again');
+  same(new DriveSync(store, store.index, drive).pending(), 0);
+  yes(doc.startsWith('Bills/'), 'saved in folder');
+});
+
+await test('drive: rename and move do not upload again', async () => {
+  const { store, drive, sync, pdf } = await syncSetup();
+  await store.createFolder('', 'A'); await store.createFolder('', 'B');
+  const doc = await store.save('A', pdf());
+  await sync();
+  const renamed = await store.rename(doc, 'Rent');
+  await store.move(renamed, 'B');
+  await store.rename('A', 'Old');
+  same(new DriveSync(store, store.index, drive).pending(), 2, 'pending');
+  await sync();
+  same(drive.tree(), ['B', 'B/Rent.pdf', 'Old']);
+  same(drive.uploads, 1);
+});
+
+await test('drive: a deleted folder is trashed, with documents moved into it before syncing', async () => {
+  const { store, drive, sync, pdf } = await syncSetup();
+  await store.createFolder('', 'Keep'); await store.createFolder('', 'Gone');
+  const doc = await store.save('Keep', pdf());
+  await sync();
+  await store.move(doc, 'Gone');
+  await store.delete('Gone');
+  await sync();
+  same(drive.tree(), ['Keep']);
+  same(store.index.trash.size, 0, 'trash done');
+});
+
+await test('drive: a name reused after deleting is a new document', async () => {
+  const { store, drive, sync, pdf } = await syncSetup();
+  const a = await store.rename(await store.save('', pdf('a')), 'Doc');
+  await sync();
+  await store.delete(a);
+  await store.rename(await store.save('', pdf('bb')), 'Doc');
+  await sync();
+  same(drive.tree(), ['Doc.pdf']);
+  same(drive.uploads, 2);
+  same([...drive.files.values()].filter((f) => f.name === 'Doc.pdf' && !f.trashed)[0].size, 7, 'new contents');
+});
+
+await test('drive: a lost answer makes no duplicate, even if renamed meanwhile', async () => {
+  const { store, drive, sync, pdf } = await syncSetup();
+  const doc = await store.save('', pdf());
+  await sync();
+  await store.save('', pdf(), new Date(2020, 0, 1));
+  drive.loseNext = true;
+  let failed = false;
+  try { await sync(); } catch { failed = true; }
+  yes(failed, 'first run fails');
+  await store.rename('Scan 2020-01-01 00.00.00.pdf', 'Later');
+  await sync();
+  same(drive.tree(), [doc, 'Later.pdf'].sort());
+  same(drive.uploads, 2);
+});
+
+await test('drive: changes made during an upload are applied by the next run', async () => {
+  const { store, drive, sync, pdf } = await syncSetup();
+  await store.createFolder('', 'F');
+  const doc = await store.save('', pdf());
+  let moved = null;
+  drive.hook = async (name) => { if (name.endsWith('.pdf') && !moved) moved = await store.move(doc, 'F'); };
+  await sync();
+  drive.hook = null;
+  await sync();
+  same(drive.tree(), ['F', 'F/' + doc]);
+  same(drive.uploads, 1);
+});
+
+await test('drive: a folder trashed in Drive is made again', async () => {
+  const { store, drive, sync, pdf } = await syncSetup();
+  await store.createFolder('', 'F');
+  await store.save('F', pdf());
+  await sync();
+  drive.files.get(store.index.entry('F').id).trashed = true;
+  await sync();
+  same(drive.tree(), localTree(store));
+});
+
+await test('drive: the client sends the right requests', async () => {
+  const calls = [];
+  const fake = async (url, init) => {
+    calls.push({ url, method: init.method, auth: init.headers.Authorization, type: init.headers['Content-Type'], body: init.body });
+    const reply = (status, json) => new Response(json ? JSON.stringify(json) : '', { status });
+    if (url.includes('generateIds')) return reply(200, { ids: ['N1'] });
+    if (url.includes('/upload/')) return calls.filter((c) => c.url.includes('/upload/')).length > 1 ? reply(409, { error: { message: 'exists' } }) : reply(200, { id: 'N1' });
+    if (url.includes('/F404')) return reply(404, { error: { message: 'gone' } });
+    if (url.includes('/F500')) return reply(503, { error: { message: 'busy', errors: [{ reason: 'backendError' }] } });
+    if (init.method === 'GET') return reply(200, { name: 'n', parents: ['P'], trashed: false });
+    return reply(200, { id: 'x' });
+  };
+  const c = new DriveClient('TOKEN', fake);
+  same(await c.newId(), 'N1');
+  same(calls[0].auth, 'Bearer TOKEN');
+  same(await c.create('N1', 'Doc.pdf', 'P', new Blob(['%PDF-1'])), true, 'upload');
+  const up = calls[1];
+  yes(up.url.includes('uploadType=multipart') && up.type.startsWith('multipart/related; boundary='), 'multipart');
+  const text = await up.body.text();
+  yes(text.includes('"id":"N1"') && text.includes('"parents":["P"]') && text.includes('application/pdf') && text.includes('%PDF-1'), 'body');
+  same(await c.create('N1', 'Doc.pdf', 'P', new Blob(['%PDF-1'])), false, '409 = exists');
+  same(await c.create('D1', 'Folder', null, null), true, 'folder');
+  same(JSON.parse(calls[3].body).mimeType, 'application/vnd.google-apps.folder');
+  same(await c.get('F404'), null);
+  same(await c.get('X'), { name: 'n', parent: 'P', trashed: false });
+  same(await c.update('X', 'New', 'P', 'Q'), true);
+  yes(calls.at(-1).url.includes('addParents=Q') && calls.at(-1).url.includes('removeParents=P'), 'move');
+  same(await c.update('F404', 'New', 'P', 'P'), false);
+  let err = null;
+  try { await c.get('F500'); } catch (e) { err = e; }
+  yes(err && err.status === 503 && err.isTemporary, 'temporary error');
+  const offline = new DriveClient('T', async () => { throw new TypeError('Failed to fetch'); });
+  err = null;
+  try { await offline.newId(); } catch (e) { err = e; }
+  yes(err && err.status === 0 && err.isTemporary, 'offline');
+});
+
+await test('drive: sign-in checks Google’s answer', async () => {
+  const storage = new MapStorage();
+  let went = null;
+  const auth = new DriveAuth({ clientId: 'CID', storage, redirectUri: 'https://x.test/app/', navigate: (u) => { went = new URL(u); } });
+  same(auth.takeRedirect(''), null, 'nothing');
+  auth.signIn();
+  same(went.origin + went.pathname, 'https://accounts.google.com/o/oauth2/v2/auth');
+  same(went.searchParams.get('client_id'), 'CID');
+  same(went.searchParams.get('redirect_uri'), 'https://x.test/app/');
+  same(went.searchParams.get('response_type'), 'token');
+  same(went.searchParams.get('scope'), SCOPE);
+  same(went.searchParams.get('prompt'), null);
+  const state = went.searchParams.get('state');
+  same(auth.takeRedirect(`#state=wrong&access_token=A&scope=${encodeURIComponent(SCOPE)}`).error, 'state', 'forged');
+  auth.signIn();
+  const s2 = went.searchParams.get('state');
+  yes(s2 !== state && s2.length === 32, 'new state');
+  const now = 1_000_000;
+  same(auth.takeRedirect(`#state=${s2}&access_token=A&expires_in=3599&scope=${encodeURIComponent(SCOPE)}`, now), { ok: true, silent: false, error: null });
+  same(auth.token(now), 'A');
+  same(auth.token(now + 3_600_000), null, 'runs out');
+  yes(auth.connected, 'connected');
+  auth.signIn(true);
+  same(went.searchParams.get('prompt'), 'none');
+  same(auth.takeRedirect(`#state=${went.searchParams.get('state')}&error=interaction_required`), { ok: false, silent: true, error: 'interaction_required' });
 });
 
 // --- Image processing ---
