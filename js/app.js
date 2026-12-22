@@ -5,8 +5,8 @@ import { Filter, FILTERS, defaultLevels, sameLevels, levelsTable, histogram, app
 import { loadCv, cvLoaded, detect, cutOut, prepare, applyFilter } from './images.js';
 import { makePdf, pdfImages } from './pdf.js';
 import { readTitle, warmUp } from './ocr.js';
-import { DriveIndex, DriveSync, DriveClient, DriveAuth, DriveError } from './drive.js';
-import { GOOGLE_CLIENT_ID } from './config.js';
+import { SyncIndex, DropboxSync, DropboxClient, DropboxAuth, DropboxError, SyncIncomplete } from './dropbox.js';
+import { DROPBOX_APP_KEY } from './config.js';
 
 const app = document.getElementById('app');
 const state = { store: null, folder: '', scan: null, onList: false };
@@ -296,7 +296,7 @@ function showList(message = null) {
       iconButton('newFolder', 'New folder', async () => {
         if (await newFolderIn(folder)) showList();
       }),
-      drive ? iconButton('cloud', 'Google Drive', driveMenu) : null),
+      drive ? iconButton('cloud', 'Dropbox', syncMenu) : null),
     drive ? syncLine() : null,
     isIos && !standalone && !folder
       ? h('p', { class: 'install-hint' }, 'To install: tap Share, then “Add to Home Screen”.')
@@ -307,7 +307,6 @@ function showList(message = null) {
       h('button', { class: 'primary big', onclick: startScan }, icon('camera'), 'Scan'))));
   state.onList = true;
   if (message) toast(message);
-  if (drive) setTimeout(maybeReconnect, 1500);
 }
 
 function itemActions(item) {
@@ -1155,27 +1154,30 @@ async function fileDocument(path, title) {
   showList(moved ? `Saved as “${titleOf(moved)}”` : 'The document could not be moved.');
 }
 
-// --- Google Drive ---
-
-const SILENT_RETRY_MS = 10 * 60_000;
+// --- Dropbox ---
 
 /** Sync state: one run at a time; a change during a run starts another one after it. */
-function setUpDrive() {
-  if (!GOOGLE_CLIENT_ID) return;
-  const index = new DriveIndex(localStorage);
-  const auth = new DriveAuth({ clientId: GOOGLE_CLIENT_ID, redirectUri: new URL('.', location.href).href });
+async function setUpSync() {
+  ['pdfscan.drive', 'pdfscan.driveToken', 'pdfscan.driveConnected', 'pdfscan.driveState', 'pdfscan.driveSynced', 'pdfscan.driveSilentTry']
+    .forEach((k) => localStorage.removeItem(k)); // left by the Google Drive version
+  if (!DROPBOX_APP_KEY) return;
+  const index = new SyncIndex(localStorage);
+  const auth = new DropboxAuth({ appKey: DROPBOX_APP_KEY, redirectUri: new URL('.', location.href).href });
   state.drive = { auth, index, running: false, again: false, timer: 0, status: 'idle', message: '' };
   state.store.index = index;
   state.store.onChange = () => scheduleSync(1500);
 
-  const answer = auth.takeRedirect(location.hash);
-  if (answer) {
-    history.replaceState(null, '', location.pathname + location.search);
-    if (answer.ok) {
-      localStorage.removeItem('pdfscan.driveSilentTry');
-      if (!answer.silent) setTimeout(() => toast('Connected to Google Drive'), 300);
-    } else if (!answer.silent && answer.error !== 'access_denied') {
-      setTimeout(() => alert(`Google sign-in did not work (${answer.error}).`), 300);
+  if (location.search) {
+    let answer = null;
+    try {
+      answer = await auth.takeRedirect(location.search);
+    } catch (e) {
+      answer = { ok: false, error: e.message };
+    }
+    if (answer) {
+      history.replaceState(null, '', location.pathname);
+      if (answer.ok) setTimeout(() => toast('Connected to Dropbox'), 300);
+      else if (answer.error !== 'access_denied') setTimeout(() => alert(`Dropbox sign-in did not work (${answer.error}).`), 300);
     }
   }
   addEventListener('online', () => scheduleSync(500));
@@ -1193,30 +1195,30 @@ function scheduleSync(delay) {
 async function runSync() {
   const d = state.drive;
   if (!d?.auth.connected) return;
+  if (!d.auth.signedIn) return setStatus('signin');
   if (d.running) {
     d.again = true;
     return;
   }
-  const token = d.auth.token();
-  if (!token) return setStatus('signin');
   d.running = true;
   setStatus('syncing');
   try {
+    const client = new DropboxClient((force) => d.auth.token(force));
     do {
       d.again = false;
-      await new DriveSync(state.store, d.index, new DriveClient(token)).run();
+      await new DropboxSync(state.store, d.index, client).run();
     } while (d.again);
-    localStorage.setItem('pdfscan.driveSynced', String(Date.now()));
+    localStorage.setItem('pdfscan.dropboxSynced', String(Date.now()));
     setStatus('synced');
   } catch (e) {
     console.warn('Sync stopped', e);
-    if (e instanceof DriveError && e.status === 401) {
-      d.auth.dropToken();
+    if (e instanceof DropboxError && e.status === 401) {
       setStatus('signin');
-      setTimeout(maybeReconnect, 500);
-    } else if (e instanceof DriveError && e.isTemporary) {
-      setStatus('waiting', navigator.onLine ? 'Google Drive is busy' : 'Offline');
+    } else if (e instanceof DropboxError && e.isTemporary) {
+      setStatus('waiting', navigator.onLine ? 'Dropbox is busy' : 'Offline');
       scheduleSync(60_000);
+    } else if (e instanceof SyncIncomplete) {
+      setStatus('error', e.message);
     } else {
       setStatus('error', e.message || String(e));
     }
@@ -1226,8 +1228,7 @@ async function runSync() {
 }
 
 function pendingChanges() {
-  const d = state.drive;
-  return new DriveSync(state.store, d.index, null).pending();
+  return new DropboxSync(state.store, state.drive.index, null).pending();
 }
 
 function setStatus(status, message = '') {
@@ -1243,61 +1244,46 @@ function syncLine() {
   if (!d.auth.connected) return h('span', { class: 'sync-line', hidden: true });
   const waiting = pendingChanges();
   const changes = `${waiting} ${waiting === 1 ? 'change' : 'changes'}`;
-  const synced = Number(localStorage.getItem('pdfscan.driveSynced') || 0);
+  const synced = Number(localStorage.getItem('pdfscan.dropboxSynced') || 0);
   let text;
   let action = () => runSync();
   if (d.status === 'syncing') {
-    text = 'Syncing with Google Drive…';
+    text = 'Syncing with Dropbox…';
     action = null;
-  } else if (d.status === 'signin' || (!d.auth.token() && waiting)) {
-    text = waiting ? `${changes} to sync · tap to sign in to Google` : 'Tap to sign in to Google again';
+  } else if (d.status === 'signin' || !d.auth.signedIn) {
+    text = 'Dropbox sign-in needed · tap to sign in';
     action = () => d.auth.signIn();
   } else if (d.status === 'waiting') {
     text = `${d.message} · ${changes} waiting`;
   } else if (d.status === 'error') {
-    text = `Google Drive: ${d.message} · tap to retry`;
+    text = `${d.message} · tap to retry`;
   } else if (waiting) {
     text = `${changes} to sync · tap to sync now`;
   } else {
-    text = synced ? `Synced with Google Drive · ${formatDate(synced)}` : 'Google Drive connected';
+    text = synced ? `Synced with Dropbox · ${formatDate(synced)}` : 'Dropbox connected';
   }
-  return h('button', { class: `sync-line ${d.status}`, onclick: action, disabled: !action }, icon(d.status === 'syncing' ? 'sync' : 'cloud'), text);
+  const status = d.status === 'idle' && !d.auth.signedIn ? 'signin' : d.status;
+  return h('button', { class: `sync-line ${status}`, onclick: action, disabled: !action }, icon(d.status === 'syncing' ? 'sync' : 'cloud'), text);
 }
 
-/**
- * Access lasts an hour. When it ran out and changes are waiting, ask Google again without a
- * prompt, which leaves the app for a moment. Only from the list, never during a scan or a
- * dialog, and at most every ten minutes.
- */
-function maybeReconnect() {
-  const d = state.drive;
-  if (!d?.auth.connected || d.auth.token() || !navigator.onLine) return;
-  if (!state.onList || state.scan || document.querySelector('.modal') || document.visibilityState !== 'visible') return;
-  if (!pendingChanges()) return;
-  const last = Number(localStorage.getItem('pdfscan.driveSilentTry') || 0);
-  if (Date.now() - last < SILENT_RETRY_MS) return;
-  localStorage.setItem('pdfscan.driveSilentTry', String(Date.now()));
-  d.auth.signIn(true);
-}
-
-function driveMenu() {
+function syncMenu() {
   const d = state.drive;
   if (!d.auth.connected) {
-    actionSheet('Google Drive', [
-      ['Connect Google Drive', 'cloud', () => {
-        if (confirm('PDF Scan will copy your documents and folders to a folder “PDF Scan iPhone” in your Google Drive, and keep it up to date while the app is open. It can only see files it created.\n\nContinue to Google?')) d.auth.signIn();
+    actionSheet('Dropbox', [
+      ['Connect Dropbox', 'cloud', () => {
+        if (confirm('PDF Scan will copy your documents and folders to its own folder in your Dropbox, inside “Apps”, and keep it up to date while the app is open. It can’t see anything else in your Dropbox.\n\nContinue to Dropbox?')) d.auth.signIn();
       }],
     ]);
     return;
   }
-  actionSheet('Google Drive', [
-    ['Sync now', 'sync', () => (d.auth.token() ? runSync() : d.auth.signIn())],
-    ['Disconnect Google Drive', 'close', () => {
-      if (!confirm('Stop syncing? Copies already in Google Drive stay there. Connecting again later uploads everything to a new folder.')) return;
+  actionSheet('Dropbox', [
+    ['Sync now', 'sync', () => (d.auth.signedIn ? runSync() : d.auth.signIn())],
+    ['Disconnect Dropbox', 'close', () => {
+      if (!confirm('Stop syncing? Copies already in Dropbox stay there. Connecting again later uploads everything again, replacing those copies.')) return;
       d.auth.disconnect();
       d.index.clear();
       setStatus('idle');
-      showList('Google Drive disconnected');
+      showList('Dropbox disconnected');
     }, 'danger'],
   ]);
 }
@@ -1312,7 +1298,7 @@ async function main() {
     console.error(e);
     return;
   }
-  setUpDrive();
+  await setUpSync();
   showList();
   // Only on the real site: on a test server, cached files would hide changes.
   if ('serviceWorker' in navigator && location.protocol === 'https:') {

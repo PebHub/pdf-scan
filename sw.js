@@ -1,6 +1,6 @@
 // Keeps PDF Scan working offline. Change VERSION with every release, so phones fetch the new files.
 
-const VERSION = 'pdfscan-2';
+const VERSION = 'pdfscan-3';
 
 const SHELL = [
   './',
@@ -9,7 +9,7 @@ const SHELL = [
   'css/app.css',
   'js/app.js',
   'js/config.js',
-  'js/drive.js',
+  'js/dropbox.js',
   'js/images.js',
   'js/levels.js',
   'js/ocr.js',
