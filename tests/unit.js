@@ -30,6 +30,12 @@ const yes = (condition, what) => {
 
 // --- Levels (as LevelsTest.kt) ---
 
+await test('version: the app and its offline copy have the same version', async () => {
+  const { APP_VERSION } = await import('../js/config.js');
+  const sw = await (await fetch('../sw.js', { cache: 'no-store' })).text();
+  same(sw.match(/const VERSION = '([^']+)'/)?.[1], APP_VERSION);
+});
+
 await test('levels: neutral changes nothing', () => {
   const t = levelsTable({ black: 0, white: 255, gamma: 1 });
   for (let i = 0; i < 256; i++) same(t[i], i, `at ${i}`);

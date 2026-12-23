@@ -1,6 +1,6 @@
 // Keeps PDF Scan working offline. Change VERSION with every release, so phones fetch the new files.
 
-const VERSION = 'pdfscan-7';
+const VERSION = 'pdfscan-8'; // the same as APP_VERSION in js/config.js
 
 const SHELL = [
   './',
@@ -23,7 +23,12 @@ const SHELL = [
 ];
 
 self.addEventListener('install', (event) => {
-  event.waitUntil(caches.open(VERSION).then((cache) => cache.addAll(SHELL)).then(() => self.skipWaiting()));
+  // Fresh from the website, not from the browser's own short-term cache, so no old file slips in.
+  event.waitUntil(
+    caches.open(VERSION)
+      .then((cache) => cache.addAll(SHELL.map((url) => new Request(url, { cache: 'reload' }))))
+      .then(() => self.skipWaiting()),
+  );
 });
 
 self.addEventListener('activate', (event) => {

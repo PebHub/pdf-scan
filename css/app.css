@@ -191,6 +191,7 @@ button.big { padding: 14px 32px; font-size: 18px; display: inline-flex; align-it
 .sheet-action { display: flex; align-items: center; gap: 14px; border: none; border-radius: 10px; background: transparent; text-align: left; padding: 12px; }
 .sheet-action.danger { color: var(--danger); }
 .sheet-cancel { margin-top: 8px; font-weight: 600; }
+.sheet-note { font-size: 13px; color: var(--muted); text-align: center; margin: 10px 8px 0; }
 
 .modal.busy { background: rgba(0, 0, 0, 0.5); display: flex; align-items: center; justify-content: center; z-index: 40; }
 .busy-box { background: var(--surface); color: var(--text); border-radius: 16px; padding: 24px; min-width: 220px; max-width: 320px; display: flex; flex-direction: column; align-items: center; gap: 12px; text-align: center; }

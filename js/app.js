@@ -6,7 +6,7 @@ import { loadCv, cvLoaded, detect, cutOut, prepare, applyFilter } from './images
 import { makePdf, pdfImages } from './pdf.js';
 import { readTitle, warmUp } from './ocr.js';
 import { SyncIndex, DropboxSync, DropboxClient, DropboxAuth, DropboxError, SyncIncomplete } from './dropbox.js';
-import { DROPBOX_APP_KEY } from './config.js';
+import { DROPBOX_APP_KEY, APP_VERSION } from './config.js';
 
 const app = document.getElementById('app');
 const state = { store: null, folder: '', scan: null, onList: false };
@@ -250,12 +250,13 @@ function pickFolder({ title, confirmLabel, start, excluded = null }) {
 }
 
 /** A list of actions sliding up from the bottom. Each closes the sheet, then runs. */
-function actionSheet(title, actions) {
+function actionSheet(title, actions, note = null) {
   let close = null;
   const sheet = h('div', { class: 'sheet-box' },
     h('h2', {}, title),
     actions.filter(Boolean).map(([label, iconName, run, extra]) =>
       h('button', { class: `sheet-action ${extra || ''}`, onclick: () => { close(); run(); } }, icon(iconName), label)),
+    note ? h('p', { class: 'sheet-note' }, note) : null,
     h('button', { class: 'sheet-cancel', onclick: () => close() }, 'Cancel'));
   close = modal(sheet, 'sheet');
   sheet.parentElement.addEventListener('click', (e) => e.target === sheet.parentElement && close());
@@ -296,7 +297,7 @@ function showList(message = null) {
       iconButton('newFolder', 'New folder', async () => {
         if (await newFolderIn(folder)) showList();
       }),
-      drive ? iconButton('cloud', 'Dropbox', syncMenu) : null),
+      drive ? iconButton('cloud', 'Dropbox and updates', syncMenu) : null),
     drive ? syncLine() : null,
     !standalone && !folder && (isIos || /Android/.test(navigator.userAgent))
       ? h('p', { class: 'install-hint' }, isIos
@@ -1344,17 +1345,60 @@ function syncLine() {
   return h('button', { class: `sync-line ${status}`, onclick: action, disabled: !action }, icon(d.status === 'syncing' ? 'sync' : 'cloud'), text);
 }
 
-function syncMenu() {
+const versionNumber = (v) => Number(String(v).replace(/^pdfscan-/, '')) || 0;
+
+/** The newest version downloaded for offline use; newer than this one if an update waits. */
+async function newestDownloaded() {
+  let newest = versionNumber(APP_VERSION);
+  try {
+    for (const key of await caches.keys()) if (key.startsWith('pdfscan-')) newest = Math.max(newest, versionNumber(key));
+  } catch {}
+  return newest;
+}
+
+/** Asks the website for a newer version; if there is one, installs it and restarts in it. */
+async function updateApp() {
+  const running = versionNumber(APP_VERSION);
+  toast('Checking for an update…');
+  try {
+    const reg = await navigator.serviceWorker?.getRegistration();
+    if (reg) {
+      await reg.update();
+      const worker = reg.installing || reg.waiting;
+      if (worker && worker.state !== 'activated') {
+        await new Promise((done) => {
+          worker.addEventListener('statechange', () => (worker.state === 'activated' || worker.state === 'redundant') && done());
+          setTimeout(done, 120_000);
+        });
+      }
+    }
+    if ((await newestDownloaded()) > running) {
+      toast('Updating…');
+      location.reload();
+    } else {
+      toast(`PDF Scan is up to date (version ${running})`);
+    }
+  } catch (e) {
+    toast(navigator.onLine ? 'The update check did not work. Try again later.' : 'No connection: can’t check for an update.');
+  }
+}
+
+async function syncMenu() {
   const d = state.drive;
+  const running = versionNumber(APP_VERSION);
+  const newest = await newestDownloaded();
+  const note = newest > running ? `PDF Scan version ${running} · version ${newest} is ready` : `PDF Scan version ${running}`;
+  const update = [newest > running ? `Update to version ${newest}` : 'Check for update', 'sync', updateApp];
   if (!d.auth.connected) {
-    actionSheet('Dropbox', [
+    actionSheet('PDF Scan', [
       ['Connect Dropbox', 'cloud', () => {
         if (confirm('PDF Scan keeps your documents and folders in step with its own folder in your Dropbox, inside “Apps”, and with your other devices, while the app is open. Documents from Dropbox are fetched when you open them. It can’t see anything else in your Dropbox.\n\nContinue to Dropbox?')) d.auth.signIn();
       }],
-    ]);
+      update,
+    ], note);
     return;
   }
-  actionSheet('Dropbox', [
+  actionSheet('PDF Scan', [
     ['Sync now', 'sync', () => (d.auth.signedIn ? runSync() : d.auth.signIn())],
     ['Disconnect Dropbox', 'close', async () => {
       if (!confirm('Stop syncing? Everything in Dropbox stays there. Documents that were only in Dropbox and never opened here are removed from this list.')) return;
@@ -1364,7 +1408,8 @@ function syncMenu() {
       setStatus('idle');
       showList('Dropbox disconnected');
     }, 'danger'],
-  ]);
+    update,
+  ], note);
 }
 
 // --- Start ---
