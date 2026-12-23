@@ -298,8 +298,10 @@ function showList(message = null) {
       }),
       drive ? iconButton('cloud', 'Dropbox', syncMenu) : null),
     drive ? syncLine() : null,
-    isIos && !standalone && !folder
-      ? h('p', { class: 'install-hint' }, 'To install: tap Share, then “Add to Home Screen”.')
+    !standalone && !folder && (isIos || /Android/.test(navigator.userAgent))
+      ? h('p', { class: 'install-hint' }, isIos
+        ? 'To install: tap Share, then “Add to Home Screen”.'
+        : 'To install: tap ⋮ in Chrome, then “Add to Home screen” or “Install app”.')
       : null,
     h('main', { class: 'list' },
       items.length ? items.map(row) : h('p', { class: 'empty' }, folder ? 'This folder is empty.' : 'No documents yet. Tap Scan to start.')),
@@ -1252,7 +1254,16 @@ async function runSync() {
 
 function syncEngine() {
   const d = state.drive;
-  return new DropboxSync(state.store, d.index, new DropboxClient((force) => d.auth.token(force)), { download: false, device: 'iPhone' });
+  return new DropboxSync(state.store, d.index, new DropboxClient((force) => d.auth.token(force)), { download: false, device: deviceName() });
+}
+
+/** What kind of device this is, for naming conflicts: "iPhone", "Android tablet" and so on. */
+function deviceName() {
+  const ua = navigator.userAgent;
+  if (/iPad/.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)) return 'iPad';
+  if (/iPhone|iPod/.test(ua)) return 'iPhone';
+  if (/Android/.test(ua)) return /Mobile/.test(ua) ? 'Android phone' : 'Android tablet';
+  return 'Browser';
 }
 
 function pendingChanges() {
