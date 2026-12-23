@@ -1,6 +1,6 @@
 // Keeps PDF Scan working offline. Change VERSION with every release, so phones fetch the new files.
 
-const VERSION = 'pdfscan-5';
+const VERSION = 'pdfscan-6';
 
 const SHELL = [
   './',

@@ -278,7 +278,7 @@ function showList(message = null) {
       : () => openViewer(item.path);
     const meta = item.folder
       ? `${store.list(item.path).length} items`
-      : `${formatDate(item.modified)} · ${formatSize(item.size)}`;
+      : `${formatDate(item.modified)} · ${formatSize(item.size)}${item.cloud ? ' · in Dropbox' : ''}`;
     return h('div', { class: 'row' },
       h('button', { class: 'row-main', onclick: open },
         h('span', { class: item.folder ? 'row-icon folder' : 'row-icon doc' }, icon(item.folder ? 'folder' : 'doc')),
@@ -314,9 +314,9 @@ function itemActions(item) {
   // Read now, so Share can run straight from the tap, as the iPhone requires.
   let file = null;
   if (!item.folder) {
-    store.blob(item.path).then((blob) => {
+    documentBlob(item.path).then((blob) => {
       if (blob) file = new File([blob], nameOf(item.path), { type: 'application/pdf' });
-    });
+    }).catch(() => {});
   }
   actionSheet(titleOf(item.path), [
     !item.folder && ['Open', 'doc', () => openViewer(item.path)],
@@ -327,9 +327,19 @@ function itemActions(item) {
   ]);
 }
 
+/** The document's contents; one that is only in Dropbox is fetched first. */
+async function documentBlob(path) {
+  const item = state.store.items.get(path);
+  if (!item?.cloud) return state.store.blob(path);
+  const d = state.drive;
+  if (!d?.auth.signedIn) throw new Error('This document is in Dropbox. Connect Dropbox to open it.');
+  toast('Fetching from Dropbox…');
+  return syncEngine().fetchNow(path);
+}
+
 async function shareFile(file, path) {
   try {
-    file ??= new File([await state.store.blob(path)], nameOf(path), { type: 'application/pdf' });
+    file ??= new File([await documentBlob(path)], nameOf(path), { type: 'application/pdf' });
     if (navigator.canShare?.({ files: [file] })) {
       await navigator.share({ files: [file], title: titleOf(path) });
     } else {
@@ -373,14 +383,15 @@ async function moveItem(item) {
 
 async function deleteItem(item) {
   const what = item.folder ? `the folder “${titleOf(item.path)}” and everything in it` : `“${titleOf(item.path)}”`;
-  if (!confirm(`Delete ${what}? This can’t be undone.`)) return;
+  const synced = state.drive?.auth.connected ? ' It is also deleted in Dropbox and on your other devices; Dropbox keeps deleted files for 30 days.' : ' This can’t be undone.';
+  if (!confirm(`Delete ${what}?${synced}`)) return;
   await state.store.delete(item.path);
   showList();
 }
 
 async function openViewer(path) {
   try {
-    const blob = await state.store.blob(path);
+    const blob = await documentBlob(path);
     const urls = pdfImages(new Uint8Array(await blob.arrayBuffer())).map((b) => URL.createObjectURL(b));
     const file = new File([blob], nameOf(path), { type: 'application/pdf' });
     show(h('div', { class: 'screen viewer' },
@@ -1181,7 +1192,7 @@ async function setUpSync() {
     }
   }
   addEventListener('online', () => scheduleSync(500));
-  document.addEventListener('visibilitychange', () => document.visibilityState === 'visible' && scheduleSync(500));
+  document.addEventListener('visibilitychange', () => document.visibilityState === 'visible' && (scheduleSync(500), watchDropbox()));
   scheduleSync(800);
 }
 
@@ -1203,13 +1214,24 @@ async function runSync() {
   d.running = true;
   setStatus('syncing');
   try {
-    const client = new DropboxClient((force) => d.auth.token(force));
+    const news = { pulled: 0, removed: 0, conflicts: [] };
     do {
       d.again = false;
-      await new DropboxSync(state.store, d.index, client).run();
+      const report = await syncEngine().run();
+      news.pulled += report.pulled;
+      news.removed += report.removed;
+      news.conflicts.push(...report.conflicts);
     } while (d.again);
     localStorage.setItem('pdfscan.dropboxSynced', String(Date.now()));
     setStatus('synced');
+    if (news.pulled || news.removed) refreshList();
+    if (news.conflicts.length) {
+      alert(`Changed on two devices: ${news.conflicts.map((t) => `“${t}”`).join(', ')}. Both versions are kept; the older one is now named “… (conflict …)”.`);
+    } else if (news.pulled || news.removed) {
+      toast(news.pulled && news.removed ? `${news.pulled} new or changed, ${news.removed} deleted from Dropbox` : news.pulled ? `${news.pulled} new or changed from Dropbox` : `${news.removed} deleted from Dropbox`);
+    }
+    if (d.index.brake.size) askBrake();
+    watchDropbox();
   } catch (e) {
     console.warn('Sync stopped', e);
     if (e instanceof DropboxError && e.status === 401) {
@@ -1219,6 +1241,7 @@ async function runSync() {
       scheduleSync(60_000);
     } else if (e instanceof SyncIncomplete) {
       setStatus('error', e.message);
+      if (e.report?.pulled || e.report?.removed) refreshList();
     } else {
       setStatus('error', e.message || String(e));
     }
@@ -1227,8 +1250,52 @@ async function runSync() {
   }
 }
 
+function syncEngine() {
+  const d = state.drive;
+  return new DropboxSync(state.store, d.index, new DropboxClient((force) => d.auth.token(force)), { download: false, device: 'iPhone' });
+}
+
 function pendingChanges() {
   return new DropboxSync(state.store, state.drive.index, null).pending();
+}
+
+/** Shows the list again after Dropbox changed it, unless something else is on screen. */
+function refreshList() {
+  if (state.onList && !document.querySelector('.sheet-box, .dialog-box')) showList();
+}
+
+/** Many documents were deleted elsewhere: they stay here until the user decides. */
+async function askBrake() {
+  const d = state.drive;
+  const engine = syncEngine();
+  const held = engine.held();
+  if (!held.length || d.asking) return;
+  d.asking = true;
+  const names = held.slice(0, 5).map((p) => `“${titleOf(p)}”`).join(', ') + (held.length > 5 ? ` and ${held.length - 5} more` : '');
+  const ok = confirm(`${held.length} documents were deleted in Dropbox or on another device: ${names}.\n\nDelete them here too? Cancel keeps them, and they are put back in Dropbox.`);
+  await engine.release(ok);
+  d.asking = false;
+  refreshList();
+  scheduleSync(200);
+}
+
+/** While the app is open, Dropbox tells it about changes made elsewhere within seconds. */
+async function watchDropbox() {
+  const d = state.drive;
+  if (d.watching || !d.index.cursor || document.visibilityState !== 'visible') return;
+  d.watching = true;
+  const cursor = d.index.cursor;
+  try {
+    const client = new DropboxClient(() => d.auth.token());
+    const r = await client.longpoll(cursor, 90);
+    d.watching = false;
+    if (!d.auth.connected || document.visibilityState !== 'visible') return;
+    if (r.changes) scheduleSync((r.backoff || 0) * 1000 + 200);
+    else setTimeout(watchDropbox, (r.backoff || 0) * 1000);
+  } catch {
+    d.watching = false;
+    setTimeout(watchDropbox, 30_000);
+  }
 }
 
 function setStatus(status, message = '') {
@@ -1271,17 +1338,18 @@ function syncMenu() {
   if (!d.auth.connected) {
     actionSheet('Dropbox', [
       ['Connect Dropbox', 'cloud', () => {
-        if (confirm('PDF Scan will copy your documents and folders to its own folder in your Dropbox, inside “Apps”, and keep it up to date while the app is open. It can’t see anything else in your Dropbox.\n\nContinue to Dropbox?')) d.auth.signIn();
+        if (confirm('PDF Scan keeps your documents and folders in step with its own folder in your Dropbox, inside “Apps”, and with your other devices, while the app is open. Documents from Dropbox are fetched when you open them. It can’t see anything else in your Dropbox.\n\nContinue to Dropbox?')) d.auth.signIn();
       }],
     ]);
     return;
   }
   actionSheet('Dropbox', [
     ['Sync now', 'sync', () => (d.auth.signedIn ? runSync() : d.auth.signIn())],
-    ['Disconnect Dropbox', 'close', () => {
-      if (!confirm('Stop syncing? Copies already in Dropbox stay there. Connecting again later uploads everything again, replacing those copies.')) return;
+    ['Disconnect Dropbox', 'close', async () => {
+      if (!confirm('Stop syncing? Everything in Dropbox stays there. Documents that were only in Dropbox and never opened here are removed from this list.')) return;
       d.auth.disconnect();
       d.index.clear();
+      await state.store.removeCloudOnly();
       setStatus('idle');
       showList('Dropbox disconnected');
     }, 'danger'],

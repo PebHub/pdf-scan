@@ -7,7 +7,7 @@ import { makePdf, pdfImages, jpegInfo } from '../js/pdf.js';
 import { Store, MemoryBackend } from '../js/store.js';
 import { loadCv, detect, cutOut, prepare, applyFilter } from '../js/images.js';
 import { readTitle } from '../js/ocr.js';
-import { SyncIndex, DropboxSync, DropboxClient, DropboxAuth, SyncIncomplete, headerJson } from '../js/dropbox.js';
+import { SyncIndex, DropboxSync, DropboxClient, DropboxAuth, SyncIncomplete, headerJson, dropboxHash } from '../js/dropbox.js';
 
 const results = [];
 async function test(name, fn) {
@@ -179,7 +179,7 @@ await test('store: names, folders, moves and deletes', async () => {
   same([...store.items.keys()], ['Archive'], 'deleted with contents');
 });
 
-// --- Dropbox ---
+// --- Dropbox (the scenarios in SYNC.md; the same in DropboxSyncTest.kt) ---
 
 class MapStorage {
   constructor() { this.m = new Map(); }
@@ -188,34 +188,56 @@ class MapStorage {
   removeItem(k) { this.m.delete(k); }
 }
 
-/** Dropbox in memory: paths are case-insensitive, uploads make missing parent folders. */
+/**
+ * Dropbox in memory, as the sync sees it: paths ignore case, uploads make missing folders, and
+ * "changes since" lists each changed item as it is now plus the places that were vacated.
+ */
 class FakeDropbox {
-  constructor() { this.items = new Map(); this.n = 0; this.uploads = 0; this.hook = null; this.loseNext = false; }
+  constructor() { this.items = new Map(); this.n = 0; this.log = []; this.uploads = 0; this.downloads = 0; this.hook = null; this.loseNext = false; }
   byPath(path) { return [...this.items].find(([, it]) => it.path.toLowerCase() === path.toLowerCase())?.[0] ?? null; }
+  meta(id) {
+    const it = this.items.get(id);
+    return { tag: it.folder ? 'folder' : 'file', id, path: it.path, lower: it.path.toLowerCase(), rev: it.rev ?? null, hash: it.hash ?? null, size: it.blob?.size ?? 0, modified: it.modified ?? 0 };
+  }
   ensureFolder(path) {
     if (path === '' || this.byPath(path)) return;
     this.ensureFolder(path.slice(0, path.lastIndexOf('/')));
-    this.items.set(`id:${++this.n}`, { path, folder: true });
+    const id = `id:${++this.n}`;
+    this.items.set(id, { path, folder: true });
+    this.log.push({ id });
   }
-  async listAll() {
-    return new Map([...this.items].map(([id, it]) => [id, { path: it.path, lower: it.path.toLowerCase(), folder: it.folder }]));
+  async listFolder() { return { entries: [...this.items.keys()].map((id) => this.meta(id)), cursor: String(this.log.length) }; }
+  async listChanges(cursor) {
+    const c = Number(cursor);
+    if (!(c <= this.log.length)) return null;
+    const ids = new Set(), gone = new Set();
+    for (const ev of this.log.slice(c)) ev.id ? ids.add(ev.id) : gone.add(ev.gone);
+    const entries = [...gone].filter((g) => !this.byPath(g)).map((g) => ({ tag: 'deleted', id: null, path: g, lower: g }));
+    for (const id of ids) if (this.items.has(id)) entries.push(this.meta(id));
+    return { entries, cursor: String(this.log.length) };
   }
   async createFolder(path) {
     if (this.byPath(path)) return null;
     this.ensureFolder(path);
     return this.byPath(path);
   }
-  async upload(path, blob, overwrite) {
-    const there = this.byPath(path);
-    if (there && !overwrite) return null;
-    this.uploads++;
+  async write(path, blob, id = null) {
     this.ensureFolder(path.slice(0, path.lastIndexOf('/')));
-    const id = there ?? `id:${++this.n}`;
-    this.items.set(id, { path, folder: false, size: blob.size });
+    id ??= `id:${++this.n}`;
+    const it = { path, folder: false, blob, rev: `r${++this.n}`, hash: await dropboxHash(blob), modified: Date.now() };
+    this.items.set(id, it);
+    this.log.push({ id });
+    return { id, rev: it.rev, hash: it.hash };
+  }
+  async upload(path, blob) {
+    if (this.byPath(path)) return null;
+    this.uploads++;
+    const meta = await this.write(path, blob);
     await this.hook?.(path);
     if (this.loseNext) { this.loseNext = false; throw new Error('lost'); }
-    return id;
+    return meta;
   }
+  async download(id) { this.downloads++; return this.items.get(id).blob; }
   async metadata(path) { const id = this.byPath(path); return id ? { id, folder: this.items.get(id).folder } : null; }
   async move(id, to) {
     const it = this.items.get(id);
@@ -223,145 +245,255 @@ class FakeDropbox {
     const there = this.byPath(to);
     if (there && there !== id) return 'conflict';
     const from = it.path;
-    for (const x of this.items.values()) if (x.path === from || x.path.startsWith(from + '/')) x.path = to + x.path.slice(from.length);
+    for (const [k, x] of this.items) {
+      if (x.path === from || x.path.startsWith(from + '/')) {
+        this.log.push({ gone: x.path.toLowerCase() });
+        x.path = to + x.path.slice(from.length);
+        this.log.push({ id: k });
+      }
+    }
     return 'ok';
   }
   async remove(id) {
-    const it = this.items.get(id); if (!it) return;
+    const it = this.items.get(id);
+    if (!it) return;
     for (const [k, x] of [...this.items]) if (x.path === it.path || x.path.startsWith(it.path + '/')) this.items.delete(k);
+    this.log.push({ gone: it.path.toLowerCase() });
   }
+  /** As if changed on dropbox.com: a new file, or a new version of one. */
+  async put(path, text) { return this.write(path, new Blob([text]), this.byPath(path)); }
   tree() { return [...this.items.values()].map((it) => it.path.slice(1)).sort(); }
+  text(path) { return this.items.get(this.byPath(path)).blob.text(); }
 }
 
-async function syncSetup() {
+const pdf = (text = 'x') => new Blob([`%PDF ${text}`], { type: 'application/pdf' });
+const treeOf = (store) => store.walk().map((i) => i.path).sort();
+
+async function device(box, { download = false, name = 'iPhone' } = {}) {
   const storage = new MapStorage();
   const store = await Store.open(new MemoryBackend());
   store.index = new SyncIndex(storage);
-  const box = new FakeDropbox();
-  const sync = () => new DropboxSync(store, store.index, box).run();
-  const pdf = (text = 'x') => new Blob([`%PDF ${text}`], { type: 'application/pdf' });
-  return { storage, store, box, sync, pdf };
+  const engine = () => new DropboxSync(store, store.index, box, { download, device: name, now: () => new Date(2026, 11, 23) });
+  return { storage, store, engine, sync: () => engine().run() };
 }
-const localTree = (store) => store.walk().map((i) => i.path).sort();
-const pendingOf = (store, box) => new DropboxSync(store, store.index, box).pending();
 
-await test('dropbox: mirrors the tree once, even after a restart', async () => {
-  const { storage, store, box, sync, pdf } = await syncSetup();
-  await store.createFolder('', 'Bills');
-  await store.createFolder('Bills', 'Leer');
-  await store.save('Bills', pdf());
-  same(pendingOf(store, box), 3);
-  await sync();
-  same(box.tree(), localTree(store));
-  same(box.uploads, 1);
-  store.index = new SyncIndex(storage);
-  await sync();
-  same(box.uploads, 1, 'not again');
-  same(pendingOf(store, box), 0);
+/** A device with folders Bills/2026, and documents top.pdf and Bills/2026/power.pdf. */
+async function filled(box, options) {
+  const d = await device(box, options);
+  await d.store.createFolder('', 'Bills');
+  await d.store.createFolder('Bills', '2026');
+  await d.store.rename(await d.store.save('', pdf('top'), new Date(2026, 0, 1)), 'top');
+  await d.store.rename(await d.store.save('Bills/2026', pdf('power'), new Date(2026, 0, 2)), 'power');
+  return d;
+}
+const initial = ['Bills', 'Bills/2026', 'Bills/2026/power.pdf', 'top.pdf'];
+
+await test('dropbox: uploads the tree once, even after a restart', async () => {
+  const box = new FakeDropbox();
+  const a = await filled(box);
+  same(a.engine().pending(), 4);
+  await a.sync();
+  same(box.tree(), initial);
+  a.store.index = new SyncIndex(a.storage);
+  await a.sync();
+  same(box.uploads, 2, 'not again');
+  same(a.engine().pending(), 0);
 });
 
-await test('dropbox: rename and move do not upload again', async () => {
-  const { store, box, sync, pdf } = await syncSetup();
-  await store.createFolder('', 'A'); await store.createFolder('', 'B');
-  const doc = await store.save('A', pdf());
-  await sync();
-  await store.move(await store.rename(doc, 'Miete'), 'B');
-  await store.rename('A', 'Alt');
-  await store.rename('B', 'Neu');
-  same(pendingOf(store, box), 3, 'pending');
-  await sync();
-  same(box.tree(), ['Alt', 'Neu', 'Neu/Miete.pdf']);
-  same(box.uploads, 1);
-  same(pendingOf(store, box), 0);
+await test('dropbox: another device gets everything; the iPhone keeps documents in Dropbox until opened', async () => {
+  const box = new FakeDropbox();
+  const a = await filled(box);
+  await a.sync();
+  const b = await device(box, { download: true, name: 'Tablet' });
+  await b.sync();
+  same(treeOf(b.store), initial);
+  same(await (await b.store.blob('top.pdf')).text(), '%PDF top');
+  const c = await device(box);
+  const report = await c.sync();
+  same(treeOf(c.store), initial);
+  same(report.pulled, 4);
+  yes(c.store.items.get('top.pdf').cloud, 'listed only');
+  same(await (await c.engine().fetchNow('top.pdf')).text(), '%PDF top');
+  yes(!c.store.items.get('top.pdf').cloud, 'now here');
+  same(box.uploads, 2, 'nothing uploaded back');
 });
 
-await test('dropbox: a renamed document’s old name can be reused at once', async () => {
-  const { store, box, sync, pdf } = await syncSetup();
-  const a = await store.rename(await store.save('', pdf('old')), 'Doc');
-  await sync();
-  await store.rename(a, 'Older');
-  await store.rename(await store.save('', pdf('newer')), 'Doc');
-  await sync();
-  same(box.tree(), ['Doc.pdf', 'Older.pdf']);
-  same(box.items.get(box.byPath('/Doc.pdf')).size, 10, 'new contents under the old name');
+await test('dropbox: renames and moves travel both ways without uploading again', async () => {
+  const box = new FakeDropbox();
+  const a = await filled(box);
+  await a.sync();
+  const b = await device(box, { download: true });
+  await b.sync();
+  await a.store.rename('Bills', 'Invoices');
+  await a.store.move('top.pdf', 'Invoices/2026');
+  await a.sync();
+  await b.sync();
+  same(treeOf(b.store), ['Invoices', 'Invoices/2026', 'Invoices/2026/power.pdf', 'Invoices/2026/top.pdf']);
+  await b.store.rename('Invoices/2026/top.pdf', 'Top');
+  await b.sync();
+  await a.sync();
+  same(treeOf(a.store), ['Invoices', 'Invoices/2026', 'Invoices/2026/Top.pdf', 'Invoices/2026/power.pdf'], 'case-only rename too');
+  same(box.uploads, 2);
+  same(box.downloads, 2);
 });
 
-await test('dropbox: deleting removes, also documents moved in before syncing', async () => {
-  const { store, box, sync, pdf } = await syncSetup();
-  await store.createFolder('', 'Keep'); await store.createFolder('', 'Gone');
-  const doc = await store.save('Keep', pdf());
-  await sync();
-  await store.move(doc, 'Gone');
-  await store.delete('Gone');
-  const again = await store.rename(await store.save('', pdf('b')), 'Gone');
-  await sync();
-  same(box.tree(), ['Gone.pdf', 'Keep']);
-  same(store.index.trash.size, 0, 'trash done');
-  yes(again === 'Gone.pdf', 'name');
+await test('dropbox: changes made on dropbox.com arrive: new, renamed, new version, deleted', async () => {
+  const box = new FakeDropbox();
+  const a = await filled(box, { download: true });
+  await a.sync();
+  await box.put('/Bills/new.pdf', '%PDF new');
+  await box.move(box.byPath('/top.pdf'), '/Bills/moved.pdf');
+  await box.put('/Bills/2026/power.pdf', '%PDF power v2');
+  await box.put('/notes.txt', 'not a PDF');
+  const report = await a.sync();
+  same(treeOf(a.store), ['Bills', 'Bills/2026', 'Bills/2026/power.pdf', 'Bills/moved.pdf', 'Bills/new.pdf']);
+  same(await (await a.store.blob('Bills/2026/power.pdf')).text(), '%PDF power v2');
+  same(report.pulled, 3);
+  await box.remove(box.byPath('/Bills/new.pdf'));
+  await a.sync();
+  same(treeOf(a.store), ['Bills', 'Bills/2026', 'Bills/2026/power.pdf', 'Bills/moved.pdf']);
+  same(box.tree().includes('notes.txt'), true, 'other files are left alone');
+});
+
+await test('dropbox: a folder spelled differently in Dropbox is the same folder here', async () => {
+  const box = new FakeDropbox();
+  const a = await filled(box, { download: true });
+  await box.put('/bills/2026/water.pdf', '%PDF water'); // lower case, as another app might write it
+  await a.sync();
+  same(treeOf(a.store), ['Bills', 'Bills/2026', 'Bills/2026/power.pdf', 'Bills/2026/water.pdf', 'top.pdf']);
+  same(await (await a.store.blob('Bills/2026/water.pdf')).text(), '%PDF water');
+});
+
+await test('dropbox: deleted on one device, deleted on the other', async () => {
+  const box = new FakeDropbox();
+  const a = await filled(box);
+  await a.store.rename(await a.store.save('', pdf('more'), new Date(2026, 0, 3)), 'more');
+  await a.store.rename(await a.store.save('', pdf('most'), new Date(2026, 0, 4)), 'most');
+  await a.sync();
+  const b = await device(box, { download: true });
+  await b.sync();
+  await a.store.delete('top.pdf');
+  await a.sync();
+  await b.sync();
+  same(treeOf(b.store), ['Bills', 'Bills/2026', 'Bills/2026/power.pdf', 'more.pdf', 'most.pdf']);
+});
+
+await test('dropbox: deleted there but renamed here: kept and uploaded again', async () => {
+  const box = new FakeDropbox();
+  const a = await filled(box);
+  await a.sync();
+  await box.remove(box.byPath('/top.pdf'));
+  await a.store.rename('top.pdf', 'keep');
+  await a.sync();
+  same(treeOf(a.store), ['Bills', 'Bills/2026', 'Bills/2026/power.pdf', 'keep.pdf']);
+  same(box.tree(), treeOf(a.store));
+});
+
+await test('dropbox: many deletions wait for a decision', async () => {
+  for (const deleteHere of [false, true]) {
+    const box = new FakeDropbox();
+    const a = await device(box, { download: true });
+    await a.store.createFolder('', 'Many');
+    for (let i = 0; i < 12; i++) await a.store.save('Many', pdf(String(i)), new Date(2026, 0, 1, 0, 0, i));
+    await a.store.save('', pdf('alone'), new Date(2026, 0, 2));
+    await a.sync();
+    await box.remove(box.byPath('/Many'));
+    const report = await a.sync();
+    same(report.held, 13, 'held, with the folder');
+    same(a.engine().held().length, 12);
+    same(a.store.list('Many').length, 12, 'still here');
+    await a.engine().release(deleteHere);
+    await a.sync();
+    same(a.store.list('Many').length, deleteHere ? 0 : 12);
+    same(box.tree().length, deleteHere ? 1 : 14, deleteHere ? 'gone everywhere' : 'uploaded again');
+  }
+});
+
+await test('dropbox: same name, different documents: both kept, the newer keeps the name', async () => {
+  const box = new FakeDropbox();
+  const a = await device(box, { download: true, name: 'Tablet' });
+  const b = await device(box, { download: true, name: 'iPhone' });
+  await a.store.rename(await a.store.save('', pdf('older'), new Date(2026, 0, 1)), 'Rent');
+  await b.store.rename(await b.store.save('', pdf('newer'), new Date(2030, 0, 1)), 'Rent');
+  await a.sync();
+  const report = await b.sync();
+  same(report.conflicts, ['Rent']);
+  await a.sync();
+  const both = ['Rent (conflict iPhone 2026-12-23).pdf', 'Rent.pdf'];
+  same(treeOf(a.store), both);
+  same(treeOf(b.store), both);
+  same(box.tree(), both);
+  same(await box.text('/Rent.pdf'), '%PDF newer');
+  same(await (await a.store.blob('Rent.pdf')).text(), '%PDF newer');
+});
+
+await test('dropbox: the same document on two devices is linked, not doubled', async () => {
+  const box = new FakeDropbox();
+  const a = await filled(box);
+  await a.sync();
+  const b = await filled(box);
+  const report = await b.sync();
+  same(report.conflicts, []);
+  same(box.tree(), initial);
+  same(box.uploads, 2);
+  same(b.engine().pending(), 0);
 });
 
 await test('dropbox: a lost answer makes no duplicate, even if renamed meanwhile', async () => {
-  const { store, box, sync, pdf } = await syncSetup();
-  await store.save('', pdf(), new Date(2020, 0, 1));
+  const box = new FakeDropbox();
+  const a = await device(box);
+  await a.store.save('', pdf(), new Date(2020, 0, 1));
   box.loseNext = true;
   let failed = false;
-  try { await sync(); } catch { failed = true; }
+  try { await a.sync(); } catch { failed = true; }
   yes(failed, 'first run fails');
-  await sync();
-  same(box.tree(), ['Scan 2020-01-01 00.00.00.pdf']);
-  await store.rename('Scan 2020-01-01 00.00.00.pdf', 'Later');
-  await sync();
+  await a.store.rename('Scan 2020-01-01 00.00.00.pdf', 'Later');
+  await a.sync();
   same(box.tree(), ['Later.pdf']);
-});
-
-await test('dropbox: a lost answer, then a rename before the next run, leaves no stray copy', async () => {
-  const { store, box, sync, pdf } = await syncSetup();
-  await store.save('', pdf(), new Date(2020, 0, 1));
-  box.loseNext = true;
-  try { await sync(); } catch {}
-  await store.rename('Scan 2020-01-01 00.00.00.pdf', 'Renamed');
-  await sync();
-  same(box.tree(), ['Renamed.pdf']);
+  same(treeOf(a.store), ['Later.pdf']);
   same(box.uploads, 1, 'not uploaded again');
 });
 
 await test('dropbox: changes made during an upload are applied by the next run', async () => {
-  const { store, box, sync, pdf } = await syncSetup();
-  await store.createFolder('', 'F');
-  const doc = await store.save('', pdf());
-  const gone = await store.save('', pdf(), new Date(2020, 0, 1));
+  const box = new FakeDropbox();
+  const a = await device(box);
+  await a.store.createFolder('', 'F');
+  const doc = await a.store.save('', pdf(), new Date(2026, 0, 2));
+  const gone = await a.store.save('', pdf('x'), new Date(2020, 0, 1));
   box.hook = async (path) => {
-    if (path === '/' + doc) await store.move(doc, 'F');
-    if (path === '/' + gone) await store.delete(gone);
+    if (path === '/' + doc) await a.store.move(doc, 'F');
+    if (path === '/' + gone) await a.store.delete(gone);
   };
-  await sync();
+  await a.sync();
   box.hook = null;
-  same(pendingOf(store, box), 1, 'the move');
-  await sync();
+  same(a.engine().pending(), 1, 'the move');
+  await a.sync();
   same(box.tree(), ['F', 'F/' + doc]);
+  same(treeOf(a.store), ['F', 'F/' + doc]);
 });
 
-await test('dropbox: things deleted or moved in Dropbox are put right', async () => {
-  const { store, box, sync, pdf } = await syncSetup();
-  await store.createFolder('', 'F');
-  await store.save('F', pdf());
-  await store.save('', pdf(), new Date(2020, 0, 1));
-  await sync();
-  await box.remove(box.byPath('/F'));
-  await box.move(box.byPath('/Scan 2020-01-01 00.00.00.pdf'), '/Elsewhere.pdf');
-  await sync();
-  same(box.tree(), localTree(store));
+await test('dropbox: when Dropbox forgets the cursor, it starts afresh without doubles', async () => {
+  const box = new FakeDropbox();
+  const a = await filled(box);
+  await a.sync();
+  a.store.index.setCursor('999999');
+  await a.sync();
+  same(treeOf(a.store), initial);
+  same(box.tree(), initial);
 });
 
-await test('dropbox: a folder name taken by a file there is reported, the rest syncs', async () => {
-  const { store, box, sync, pdf } = await syncSetup();
-  box.items.set('id:x', { path: '/F', folder: false });
-  await store.createFolder('', 'F');
-  await store.save('', pdf());
-  let err = null;
-  try { await sync(); } catch (e) { err = e; }
-  yes(err instanceof SyncIncomplete, 'reported');
-  same(box.tree().length, 2, 'the document still synced');
+await test('dropbox: a new account gets everything; documents only in the old one leave', async () => {
+  const box = new FakeDropbox();
+  const a = await filled(box);
+  await a.sync();
+  await box.put('/elsewhere.pdf', '%PDF from another device');
+  await a.sync();
+  yes(a.store.items.get('elsewhere.pdf').cloud, 'listed');
+  a.store.index.clear();
+  await a.store.removeCloudOnly();
+  const other = new FakeDropbox();
+  await new DropboxSync(a.store, a.store.index, other).run();
+  same(other.tree(), initial);
 });
 
 await test('dropbox: the client sends the right requests', async () => {
@@ -372,6 +504,8 @@ await test('dropbox: the client sends the right requests', async () => {
     calls.push({ url, ...init });
     if (init.headers.Authorization === 'Bearer T1' && url.endsWith('list_folder')) return reply(401, { error_summary: 'expired_access_token/' });
     if (url.endsWith('list_folder')) return reply(200, { entries: [{ '.tag': 'folder', id: 'id:1', path_display: '/A', path_lower: '/a' }], has_more: true, cursor: 'C' });
+    if (url.endsWith('continue') && JSON.parse(init.body).cursor === 'OLD') return reply(409, { error_summary: 'reset/..' });
+    if (url.endsWith('/download')) return new Response('%PDF-data', { status: 200 });
     if (url.endsWith('continue')) return reply(200, { entries: [{ '.tag': 'file', id: 'id:2', path_display: '/A/Ä.pdf', path_lower: '/a/ä.pdf' }], has_more: false });
     if (url.endsWith('/upload')) return JSON.parse(init.headers['Dropbox-API-Arg']).mode === 'add' ? reply(409, { error_summary: 'path/conflict/file/..' }) : reply(200, { id: 'id:3' });
     if (url.endsWith('move_v2')) return reply(409, { error_summary: 'from_lookup/not_found/..' });
@@ -381,16 +515,16 @@ await test('dropbox: the client sends the right requests', async () => {
     return reply(400, {});
   };
   const c = new DropboxClient(async (force) => `T${++tokens}`, fake);
-  const all = await c.listAll();
-  same([...all.keys()], ['id:1', 'id:2']);
-  same(all.get('id:2').path, '/A/Ä.pdf');
+  const all = await c.listFolder();
+  same(all.entries.map((e) => e.id), ['id:1', 'id:2']);
+  same(all.entries[1].path, '/A/Ä.pdf');
+  same(all.entries[1].tag, 'file');
   same(calls[1].headers.Authorization, 'Bearer T2', 'new token after 401');
   same(JSON.parse(calls[2].body), { cursor: 'C' });
-  same(await c.upload('/Ärger.pdf', new Blob(['%PDF']), false), null, 'conflict');
+  same(await c.upload('/Ärger.pdf', new Blob(['%PDF'])), null, 'conflict');
   const up = calls.at(-1);
   same(up.headers['Dropbox-API-Arg'], '{"path":"/\\u00c4rger.pdf","mode":"add","autorename":false,"mute":true}', 'ASCII header');
   same(up.headers['Content-Type'], 'application/octet-stream');
-  same(await c.upload('/Ärger.pdf', new Blob(['%PDF']), true), 'id:3');
   same(await c.move('id:9', '/B'), 'missing');
   same(await c.createFolder('/B'), 'id:4');
   await c.remove('id:9');
@@ -398,6 +532,11 @@ await test('dropbox: the client sends the right requests', async () => {
   try { await c.metadata('/x'); } catch (e) { err = e; }
   yes(err?.isTemporary, 'server error is temporary');
   same(headerJson({ p: 'ü€' }), '{"p":"\\u00fc\\u20ac"}');
+  same(await c.listChanges('OLD'), null, 'forgotten cursor');
+  same(await (await c.download('id:2')).text(), '%PDF-data');
+  const down = calls.at(-1);
+  same(down.headers['Dropbox-API-Arg'], '{"path":"id:2"}');
+  same(down.headers['Content-Type'], undefined, 'no body type');
 });
 
 await test('dropbox: sign-in with PKCE, then refresh', async () => {
@@ -539,7 +678,7 @@ await test('filters: the live preview matches the saved page', () => {
     for (let i = 0; i < live.length; i++) if (live[i] !== saved.data[i]) differ++;
     same(differ, 0, `${filter}: differing values`);
   }
-  same(defaultLevels(Filter.GRAY), { black: 40, white: 205, gamma: 1 });
+  same(defaultLevels(Filter.GRAY), { black: 40, white: 205, gamma: 0.4 });
 });
 
 // --- Text recognition ---

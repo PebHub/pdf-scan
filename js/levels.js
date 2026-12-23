@@ -10,7 +10,7 @@ export const FILTERS = [
 
 /** Where each filter's sliders start. Grey's values suit paper evened out by the filter. */
 export function defaultLevels(filter) {
-  return filter === Filter.GRAY ? { black: 40, white: 205, gamma: 1 } : { black: 0, white: 255, gamma: 1 };
+  return filter === Filter.GRAY ? { black: 40, white: 205, gamma: 0.4 } : { black: 0, white: 255, gamma: 1 };
 }
 
 export const isNeutral = (l) => l.black === 0 && l.white === 255 && l.gamma === 1;

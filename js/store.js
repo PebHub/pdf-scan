@@ -46,8 +46,8 @@ export class IdbBackend {
       request.onsuccess = () => {
         const cursor = request.result;
         if (!cursor) return resolve(found);
-        const { path, folder, modified, size } = cursor.value;
-        found.push({ path, folder, modified, size });
+        const { path, folder, modified, size, cloud } = cursor.value;
+        found.push({ path, folder, modified, size, cloud: !!cloud });
         cursor.continue();
       };
       request.onerror = () => reject(request.error);
@@ -103,7 +103,7 @@ export class MemoryBackend {
     this.records = new Map();
   }
   async all() {
-    return [...this.records.values()].map(({ path, folder, modified, size }) => ({ path, folder, modified, size }));
+    return [...this.records.values()].map(({ path, folder, modified, size, cloud }) => ({ path, folder, modified, size, cloud: !!cloud }));
   }
   async blob(path) {
     return this.records.get(path)?.blob ?? null;
@@ -130,7 +130,7 @@ export class Store {
 
   constructor(backend) {
     this.backend = backend;
-    this.items = new Map(); // path -> {path, folder, modified, size}, without contents
+    this.items = new Map(); // path -> {path, folder, modified, size, cloud}, without contents
     this.queue = Promise.resolve();
     this.index = null; // the DriveIndex, kept in step with moves and deletions
     this.onChange = null; // called after every change, to start a sync
@@ -142,17 +142,38 @@ export class Store {
   }
 
   /** Runs changes one after another, as the Android store's synchronized methods do. */
-  serial(work) {
+  serial(work, notify = true) {
     const result = this.queue.then(work).then((value) => {
-      this.onChange?.();
+      if (notify) this.onChange?.();
       return value;
     });
     this.queue = result.catch(() => {});
     return result;
   }
 
+  /** Dropbox ignores case in names, so this does too. */
   exists(path) {
-    return path === '' || this.items.has(path);
+    return path === '' || this.findCi(path) !== null;
+  }
+
+  /** [path] with each part that exists here spelled as it is here. */
+  canonical(path) {
+    const parts = path ? path.split('/') : [];
+    let at = '';
+    for (let i = 0; i < parts.length; i++) {
+      const found = this.findCi(at ? `${at}/${parts[i]}` : parts[i]);
+      if (found === null) return [at, ...parts.slice(i)].filter(Boolean).join('/');
+      at = found;
+    }
+    return at;
+  }
+
+  /** The path of the item at [path], whatever the case of its letters, or null. */
+  findCi(path) {
+    if (this.items.has(path)) return path;
+    const l = path.toLowerCase();
+    for (const p of this.items.keys()) if (p.toLowerCase() === l) return p;
+    return null;
   }
 
   isFolder(path) {
@@ -246,7 +267,8 @@ export class Store {
 
   async relocate(from, to) {
     if (from === to) return true;
-    if (!this.items.has(from) || this.exists(to)) return false;
+    const clash = this.findCi(to);
+    if (!this.items.has(from) || (clash !== null && clash !== from)) return false;
     const pairs = [...this.items.keys()].filter((p) => isWithin(p, from)).map((p) => [p, to + p.slice(from.length)]);
     await this.backend.rename(pairs);
     const moved = pairs.map(([p, q]) => [q, { ...this.items.get(p), path: q }]);
@@ -254,6 +276,77 @@ export class Store {
     moved.forEach(([q, item]) => this.items.set(q, item));
     this.index?.relocated(from, to);
     return true;
+  }
+
+  // --- Changes that come from Dropbox: they don't go back as local changes ---
+
+  quiet(work) {
+    return this.serial(work, false);
+  }
+
+  /** Creates the folder [path] and any folders above it that are missing. */
+  ensureFolder(path) {
+    return this.quiet(async () => {
+      const parts = path ? this.canonical(path).split('/') : [];
+      for (let i = 1; i <= parts.length; i++) {
+        const p = parts.slice(0, i).join('/');
+        if (this.isFolder(p)) continue;
+        if (this.items.has(p)) throw new Error(`“${p}” is a document, not a folder`);
+        const record = { path: p, folder: true, modified: Date.now(), size: 0 };
+        await this.backend.put(record);
+        this.items.set(p, record);
+      }
+    });
+  }
+
+  /** Stores a document fetched from Dropbox at [path], replacing what is there. */
+  putDocument(path, blob, modified) {
+    return this.quiet(async () => {
+      const record = { path, folder: false, modified: modified || Date.now(), size: blob.size, blob };
+      await this.backend.put(record);
+      this.items.set(path, { path, folder: false, modified: record.modified, size: blob.size, cloud: false });
+    });
+  }
+
+  /** Lists a document that stays in Dropbox until it is opened. */
+  putCloud(path, size, modified) {
+    return this.quiet(async () => {
+      const record = { path, folder: false, modified: modified || Date.now(), size, cloud: true };
+      await this.backend.put(record);
+      this.items.set(path, { ...record });
+    });
+  }
+
+  /** Stores the contents of a document that was only in Dropbox. */
+  fill(path, blob) {
+    return this.quiet(async () => {
+      const item = this.items.get(path);
+      if (!item) return;
+      await this.backend.put({ ...item, size: blob.size, cloud: false, blob });
+      this.items.set(path, { ...item, size: blob.size, cloud: false });
+    });
+  }
+
+  relocateTo(from, to) {
+    return this.quiet(() => this.relocate(from, to));
+  }
+
+  /** Removes [path] (and everything in it) here only. */
+  removeLocal(path) {
+    return this.quiet(async () => {
+      const gone = [...this.items.keys()].filter((p) => isWithin(p, path));
+      await this.backend.remove(gone);
+      gone.forEach((p) => this.items.delete(p));
+    });
+  }
+
+  /** Removes documents that were only listed from Dropbox (after disconnecting). */
+  removeCloudOnly() {
+    return this.quiet(async () => {
+      const gone = [...this.items.values()].filter((it) => it.cloud).map((it) => it.path);
+      await this.backend.remove(gone);
+      gone.forEach((p) => this.items.delete(p));
+    });
   }
 
   /** Deletes a document, or a folder with everything in it. */
