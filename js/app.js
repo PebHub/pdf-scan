@@ -4,6 +4,7 @@ import { Store, IdbBackend, parentOf, nameOf, titleOf } from './store.js';
 import { Filter, FILTERS, defaultLevels, sameLevels, levelsTable, histogram, applyTable } from './levels.js';
 import { loadCv, cvLoaded, detect, cutOut, prepare, applyFilter } from './images.js';
 import { makePdf, pdfImages } from './pdf.js';
+import { openPdf, showPages } from './viewpdf.js';
 import { readTitle, warmUp } from './ocr.js';
 import { SyncIndex, DropboxSync, DropboxClient, DropboxAuth, DropboxError, SyncIncomplete } from './dropbox.js';
 import { DROPBOX_APP_KEY, APP_VERSION } from './config.js';
@@ -149,11 +150,11 @@ function problem(text, error) {
  * Asks for a name. The whole name is selected when the field gets focus, so typing replaces
  * it. [onSave] returns an error message to show, or null when the name was taken.
  */
-function nameDialog({ title, initial, saveLabel = 'Save', onSave }) {
+function nameDialog({ title, initial, saveLabel = 'Save', label = 'Name', type = 'text', onSave }) {
   return new Promise((resolve) => {
     const input = h('input', {
-      type: 'text', value: initial, autocomplete: 'off', autocapitalize: 'sentences',
-      enterkeyhint: 'done', spellcheck: 'false', 'aria-label': 'Name',
+      type, value: initial, autocomplete: 'off', autocapitalize: type === 'password' ? 'none' : 'sentences',
+      enterkeyhint: 'done', spellcheck: 'false', 'aria-label': label,
     });
     const error = h('p', { class: 'error', role: 'alert' });
     let close = null;
@@ -167,8 +168,8 @@ function nameDialog({ title, initial, saveLabel = 'Save', onSave }) {
         class: 'dialog-box',
         onsubmit: async (event) => {
           event.preventDefault();
-          const name = input.value.trim();
-          if (!name) return void (error.textContent = 'Enter a name.');
+          const name = type === 'password' ? input.value : input.value.trim();
+          if (!name) return void (error.textContent = `Enter a ${label.toLowerCase()}.`);
           const message = await onSave(name);
           if (message) error.textContent = message;
           else done(name);
@@ -393,23 +394,60 @@ async function deleteItem(item) {
 }
 
 async function openViewer(path) {
+  let leave = () => {};
   try {
     const blob = await documentBlob(path);
-    const urls = pdfImages(new Uint8Array(await blob.arrayBuffer())).map((b) => URL.createObjectURL(b));
+    const bytes = new Uint8Array(await blob.arrayBuffer());
     const file = new File([blob], nameOf(path), { type: 'application/pdf' });
+    const urls = pdfImages(bytes).map((b) => URL.createObjectURL(b));
+    let pdf = null;
+    let failure = null;
+    if (urls.length) {
+      leave = () => urls.forEach((url) => URL.revokeObjectURL(url));
+    } else {
+      busy('Opening…');
+      try {
+        pdf = await openPdf(bytes, askPassword);
+        if (!pdf) return closeBusy(); // no password given
+        leave = () => pdf.loadingTask.destroy().catch(() => {});
+      } catch (e) {
+        console.error('The PDF could not be read', e);
+        failure = e;
+      }
+      closeBusy();
+    }
+    const count = pdf ? pdf.numPages : urls.length;
+    const main = h('main', { class: 'pages' },
+      failure
+        ? h('p', { class: 'empty' }, 'This app can’t show this PDF. Use Share to open it in another app.', h('br'), h('small', {}, failure.message))
+        : urls.map((url, i) => h('img', { src: url, alt: `Page ${i + 1}` })));
     show(h('div', { class: 'screen viewer' },
       h('header', { class: 'bar' },
         iconButton('back', 'Back', () => showList()),
-        h('div', { class: 'bar-title' }, h('h1', {}, titleOf(path)), h('div', { class: 'bar-sub' }, urls.length === 1 ? '1 page' : `${urls.length} pages`)),
+        h('div', { class: 'bar-title' }, h('h1', {}, titleOf(path)),
+          failure ? null : h('div', { class: 'bar-sub' }, count === 1 ? '1 page' : `${count} pages`)),
         iconButton('share', 'Share or save to Files', () => shareFile(file, path))),
-      h('main', { class: 'pages' },
-        urls.length
-          ? urls.map((url, i) => h('img', { src: url, alt: `Page ${i + 1}` }))
-          : h('p', { class: 'empty' }, 'This app can’t show this PDF. Use Share to open it in another app.'))),
-    () => urls.forEach((url) => URL.revokeObjectURL(url)));
+      main),
+    () => leave());
+    if (pdf) {
+      const stop = await showPages(pdf, main);
+      if (main.isConnected) leave = stop;
+      else stop();
+    }
   } catch (e) {
     problem('The document could not be opened.', e);
   }
+}
+
+/** Asks for a locked PDF's password; null if the user gives up. */
+async function askPassword(wrong) {
+  closeBusy();
+  const password = await nameDialog({
+    title: wrong ? 'Wrong password. Try again' : 'This PDF needs a password',
+    initial: '', saveLabel: 'Open', label: 'Password', type: 'password', onSave: () => null,
+  });
+  if (password !== null) busy('Opening…');
+  return password;
 }
 
 // --- Scanning ---

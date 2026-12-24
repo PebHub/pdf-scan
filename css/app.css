@@ -107,6 +107,8 @@ button.big { padding: 14px 32px; font-size: 18px; display: inline-flex; align-it
 
 /* --- Viewer --- */
 .pages { flex: 1; overflow-y: auto; padding: 12px calc(var(--right) + 12px) calc(var(--bottom) + 12px) calc(var(--left) + 12px); display: flex; flex-direction: column; gap: 12px; align-items: center; }
+.pdf-page { width: 100%; max-width: 900px; flex: none; background: #fff; color: #555; box-shadow: 0 1px 4px rgba(0, 0, 0, 0.25); display: flex; align-items: center; justify-content: center; }
+.pdf-page canvas { width: 100%; height: 100%; display: block; }
 .pages img { max-width: 100%; height: auto; background: #fff; box-shadow: 0 1px 4px rgba(0, 0, 0, 0.25); }
 
 /* --- Camera --- */

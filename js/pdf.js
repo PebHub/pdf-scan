@@ -93,14 +93,18 @@ export function makePdf(jpegs) {
   return new Blob(parts, { type: 'application/pdf' });
 }
 
+// How files from this app and the Android app begin: the header, then the first page's image.
+const OWN_START = '%PDF-1.4\n%\u00e2\u00e3\u00cf\u00d3\n3 0 obj\n<< /Type /XObject /Subtype /Image ';
+
 /**
  * The page images of a PDF this app (or the Android app) wrote, in page order, as JPEG blobs.
- * Other PDFs give an empty list.
+ * Other PDFs give an empty list, even if they hold pictures: those need not be whole pages.
  */
 export function pdfImages(bytes) {
   // windows-1252 turns each byte into exactly one character, so string positions are byte positions.
   const text = new TextDecoder('windows-1252').decode(bytes);
   const found = [];
+  if (!text.startsWith(OWN_START)) return found;
   const pattern = /\/Subtype \/Image [^>]*?\/Filter \/DCTDecode \/Length (\d+) >>\nstream\n/g;
   let m;
   while ((m = pattern.exec(text))) {

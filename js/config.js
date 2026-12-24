@@ -3,4 +3,4 @@
 export const DROPBOX_APP_KEY = '36bu83z9jyz5xic';
 
 // This version of the app. It must match VERSION in sw.js (a test checks), raised for each release.
-export const APP_VERSION = 'pdfscan-8';
+export const APP_VERSION = 'pdfscan-9';

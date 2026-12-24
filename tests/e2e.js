@@ -177,6 +177,36 @@ async function run() {
       $('.bar .icon-button').click();
     });
 
+    await step('a PDF from another program opens, and pages appear when scrolled to', async () => {
+      const blob = await (await fetch('pdfs/other.pdf')).blob();
+      await waitFor(() => $('.row-main'), 'the list');
+      // The app keeps the contents in the database only, so swapping them there is enough.
+      const db = await new Promise((resolve) => {
+        const r = frame.contentWindow.indexedDB.open('pdfscan', 1);
+        r.onsuccess = () => resolve(r.result);
+      });
+      const items = () => db.transaction('items', 'readwrite').objectStore('items');
+      const done = (r) => new Promise((resolve, reject) => {
+        r.onsuccess = () => resolve(r.result);
+        r.onerror = () => reject(r.error);
+      });
+      const record = await done(items().get(`Verträge/${suggested}.pdf`));
+      await done(items().put({ ...record, blob }));
+      $$('.row-main').find((r) => r.textContent.includes(suggested)).click();
+      await waitFor(() => $('.pdf-page canvas'), 'the first page');
+      await shot('10b-other');
+      const pages = $$('.pdf-page');
+      notes.push(`other PDF: ${pages.length} pages, ${$$('.pdf-page canvas').length} drawn at first`);
+      if (pages.at(-1).querySelector('canvas')) throw new Error('all pages drawn at once');
+      pages.at(-1).scrollIntoView();
+      await waitFor(() => pages.at(-1).querySelector('canvas'), 'the last page');
+      await waitFor(() => !pages[0].querySelector('canvas'), 'the first page freed');
+      await shot('10c-other-last');
+      $('.bar .icon-button').click();
+      await done(items().put(record));
+      db.close();
+    });
+
     await step('Rename and Move work from the ⋯ menu', async () => {
       await waitFor(() => $('.row .icon-button'), 'the list');
       $('.row .icon-button').click();

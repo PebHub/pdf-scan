@@ -1,6 +1,6 @@
 // Keeps PDF Scan working offline. Change VERSION with every release, so phones fetch the new files.
 
-const VERSION = 'pdfscan-8'; // the same as APP_VERSION in js/config.js
+const VERSION = 'pdfscan-9'; // the same as APP_VERSION in js/config.js
 
 const SHELL = [
   './',
@@ -16,10 +16,30 @@ const SHELL = [
   'js/pdf.js',
   'js/store.js',
   'js/title.js',
+  'js/viewpdf.js',
   'icons/icon-180.png',
   'icons/icon-192.png',
   'icons/icon-512.png',
   'vendor/opencv.js',
+  'vendor/pdfjs/pdf.min.mjs',
+  'vendor/pdfjs/pdf.worker.min.mjs',
+  'vendor/pdfjs/wasm/jbig2.wasm',
+  'vendor/pdfjs/wasm/openjpeg.wasm',
+  'vendor/pdfjs/wasm/qcms_bg.wasm',
+  'vendor/pdfjs/standard_fonts/FoxitDingbats.pfb',
+  'vendor/pdfjs/standard_fonts/FoxitFixed.pfb',
+  'vendor/pdfjs/standard_fonts/FoxitFixedBold.pfb',
+  'vendor/pdfjs/standard_fonts/FoxitFixedBoldItalic.pfb',
+  'vendor/pdfjs/standard_fonts/FoxitFixedItalic.pfb',
+  'vendor/pdfjs/standard_fonts/FoxitSerif.pfb',
+  'vendor/pdfjs/standard_fonts/FoxitSerifBold.pfb',
+  'vendor/pdfjs/standard_fonts/FoxitSerifBoldItalic.pfb',
+  'vendor/pdfjs/standard_fonts/FoxitSerifItalic.pfb',
+  'vendor/pdfjs/standard_fonts/FoxitSymbol.pfb',
+  'vendor/pdfjs/standard_fonts/LiberationSans-Bold.ttf',
+  'vendor/pdfjs/standard_fonts/LiberationSans-BoldItalic.ttf',
+  'vendor/pdfjs/standard_fonts/LiberationSans-Italic.ttf',
+  'vendor/pdfjs/standard_fonts/LiberationSans-Regular.ttf',
 ];
 
 self.addEventListener('install', (event) => {

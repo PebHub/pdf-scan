@@ -7,6 +7,7 @@ it, except when you share them yourself.
 - Live page outline, draggable corners with a magnifier, straightening, edge clean-up
 - Colour, Grey and Black & white, with Dark, Light and Gamma sliders and a histogram
 - Suggests a name from the page title (German and English)
+- Opens PDFs made by other programs too, also locked ones
 - Folders, rename, move, share or save to Files
 - Works offline once opened
 
@@ -26,5 +27,8 @@ When releasing, change `VERSION` in `sw.js`, so installed copies fetch the new f
 - [OpenCV.js](https://opencv.org) 4.10.0, Apache License 2.0: `vendor/opencv.js`
 - [Tesseract.js](https://github.com/naptha/tesseract.js) 7.0.0 and tesseract.js-core 7.0.0,
   Apache License 2.0: `vendor/tesseract/`
+- [PDF.js](https://github.com/mozilla/pdf.js) 5.7.284 (legacy build), Apache License 2.0, with the
+  decoders, fonts and character maps it comes with (licences next to them): `vendor/pdfjs/`. The
+  sample files in `tests/pdfs/` are from its tests.
 - Tesseract language data (`deu`, `eng`, 4.0.0 best_int), Apache License 2.0:
   `vendor/tesseract/lang/`

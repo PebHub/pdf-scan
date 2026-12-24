@@ -4,6 +4,7 @@
 import { Filter, defaultLevels, levelsTable, histogram, applyTable, orderCorners, pageShape, A4_RATIO } from '../js/levels.js';
 import { guessTitle } from '../js/title.js';
 import { makePdf, pdfImages, jpegInfo } from '../js/pdf.js';
+import { openPdf, drawPage } from '../js/viewpdf.js';
 import { Store, MemoryBackend } from '../js/store.js';
 import { loadCv, detect, cutOut, prepare, applyFilter } from '../js/images.js';
 import { readTitle } from '../js/ocr.js';
@@ -147,6 +148,57 @@ await test('pdf: valid structure, pages in order, readable again', async () => {
   same(images.length, 2, 'images');
   same([...new Uint8Array(await images[1].arrayBuffer())].slice(0, 50), [...b].slice(0, 50), 'second page');
   same(images[1].size, b.length, 'second page size');
+});
+
+const sample = async (name) => new Uint8Array(await (await fetch(`pdfs/${name}.pdf`)).arrayBuffer());
+const noPassword = () => { throw new Error('asked for a password'); };
+
+/** Opens a PDF, draws page 1 and returns the share of its pixels that are not light. */
+async function inkOf(bytes, askPassword = noPassword) {
+  const pdf = await openPdf(bytes, askPassword);
+  const canvas = await drawPage(pdf, 1, 400).promise;
+  const px = canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height).data;
+  let ink = 0;
+  for (let i = 0; i < px.length; i += 4) if (px[i] + px[i + 1] + px[i + 2] < 600) ink++;
+  await pdf.loadingTask.destroy();
+  return ink / (px.length / 4);
+}
+
+for (const [name, what] of [
+  ['bitmap-symbol', 'a JBIG2 scan'], ['ccitt_EndOfBlock_false', 'a fax (CCITT) scan'],
+  ['bug_jpx', 'a JPEG 2000 scan'], ['helloworld-bad', 'a damaged file with text'],
+]) {
+  await test(`other PDFs: ${what} is drawn`, async () => {
+    const bytes = await sample(name);
+    same(pdfImages(bytes).length, 0, 'own images');
+    const ink = await inkOf(bytes);
+    yes(ink > 0.0005, `page is blank (${ink})`);
+  });
+}
+
+await test('other PDFs: a locked file asks again after a wrong password, and can be given up', async () => {
+  const asked = [];
+  await inkOf(await sample('pr6531_2'), async (wrong) => {
+    asked.push(wrong);
+    return wrong ? 'asdfasdf' : 'nonsense';
+  });
+  same(asked, [false, true]);
+  same(await openPdf(await sample('pr6531_2'), async () => null), null, 'given up');
+});
+
+await test('other PDFs: a picture inside one is not taken for the page', async () => {
+  const own = new Uint8Array(await makePdf([await jpegOf(300, 400, '#444')]).arrayBuffer());
+  const other = new Uint8Array(own);
+  other[7] = 0x35; // %PDF-1.5
+  same(pdfImages(own).length, 1);
+  same(pdfImages(other).length, 0);
+  yes((await inkOf(other)) > 0.9, 'drawn');
+});
+
+await test('other PDFs: something that is no PDF is refused', async () => {
+  let error = null;
+  await openPdf(new TextEncoder().encode('hello'), noPassword).catch((e) => (error = e));
+  yes(error, 'no error');
 });
 
 // --- Store (as the store checks in DriveSyncTest.kt) ---
